@@ -1,0 +1,959 @@
+---
+title: 'Simulation study: Poisson vs negative binomial count splitting'
+subtitle: "Project 8 - reproducibility of k-means clusters and Type 1 error after clustering"
+author: "Andrea Cocco, Luca Fabris, Marco Bigon"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+  word_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 9, fig.height = 8)
+```
+
+# Contents
+
+- **Part 1** is our previous study (`1LG) simulazione_PCS_vs_NBCS_v2_sgrezzato_nuovo.Rmd`):
+  reproducibility of the clusters, measured with the ARI. Code and simulation
+  functions are the same; only the output folder is new.
+- **Part 2** is new: Type 1 error rate of differential expression tests on null genes
+  after clustering, for Naive, PCS, NBCS-known and NBCS-est. It uses the simulation
+  function of Part 1 and extends Figure 6 of the article [1].
+
+Sources are cited with the numbers of the reference list at the end, for example [1] is
+the article and [2] is the code written by its authors.
+
+# Part 1: reproducibility of the clusters
+
+## Aim
+
+We compare two ways of splitting a count matrix $X$ into two folds $X^{(1)}$ and
+$X^{(2)}$ (Neufeld et al., 2023):
+
+- **PCS**, Poisson count splitting: $X^{(1)} \mid X \sim \text{Binomial}(X, \epsilon)$;
+- **NBCS**, negative binomial count splitting:
+  $X^{(1)} \mid X \sim \text{BetaBinomial}(X, \epsilon b_j, (1-\epsilon) b_j)$,
+  with the true $b_j$ (**NBCS-known**) or with $b_j$ estimated by `sctransform` (**NBCS-est**).
+
+On each fold we run k-means and we compare the two clusterings with the
+adjusted Rand index (ARI). Two folds that are really independent give a high ARI
+only if the clusters are real (reproducibility). We also compare each fold with
+the true clusters (accuracy).
+
+What we vary:
+
+- overdispersion $\tau \in \{0, 1, 5\}$ (0 = Poisson, 1 = mild, 5 = severe);
+- true number of clusters $K^* \in \{1, 2, 5, 10\}$ ($K^*=1$: no clusters at all);
+- signal $\beta^* \in \{0.5, 1, \dots, 3\}$.
+
+What we keep fixed: $n = 500$ cells, $p = 200$ genes, $\epsilon = 0.5$.
+
+```{r libraries}
+library(countsplit)   # count splitting (Neufeld et al.)
+library(sctransform)  # estimate of the overdispersion b_j
+library(mclust)       # adjustedRandIndex(), as in Lab 6
+library(cluster)      # silhouette(), as in lecture 16
+library(ggplot2)
+library(parallel)
+
+t_start <- Sys.time()           # to measure the running time of the whole document
+```
+
+## Parameters
+
+The full study takes about 70 minutes on a laptop with all cores. Results are
+saved in `out_dir`: if the file is already there it is loaded and nothing is
+re-run. Set `quick <- TRUE` to check the code in about one minute.
+
+```{r parameters}
+n   <- 500                      # cells
+p   <- 200                      # genes (K* = 10 needs 9 blocks of 10 marker genes)
+eps <- 0.5                      # fold 1 gets half of the counts
+
+tau_grid  <- c(0, 1, 5)
+K_grid    <- c(1, 2, 5, 10)
+beta_grid <- seq(0.5, 3, by = 0.5)
+
+methods <- c("PCS", "NBCS-known", "NBCS-est")
+K_rules <- c("oracle", "silhouette", "cs_mse")
+K_max   <- 12                   # largest K tried by k-means
+nstart  <- 10                   # random starts of k-means
+nsim    <- 100                  # replicates per scenario
+seed    <- 2026
+
+quick <- TRUE                  # TRUE = small run to test the code
+rerun <- FALSE                  # TRUE = run again even if results exist
+if (quick) { nsim <- 3; beta_grid <- c(1, 3) }
+
+out_dir  <- "risultati_biostat"
+res_file <- file.path(out_dir, if (quick) "results_quick.rds" else "results.rds")
+time_file <- file.path(out_dir, if (quick) "running_time_quick.txt" else "running_time.txt")
+dir.create(out_dir, showWarnings = FALSE)
+
+# Part 1 is the previous study: if its results are available they are copied, not recomputed
+old_dir <- "risultati_simulazione_v2_sgrezzato"
+if (!quick && !file.exists(res_file) && file.exists(file.path(old_dir, "results.rds"))) {
+  file.copy(file.path(old_dir, "results.rds"), res_file)
+  file.copy(file.path(old_dir, "running_time.txt"), time_file)
+}
+```
+
+## Data generation
+
+We follow Section 4.1 of the article. Each gene has a baseline
+$\beta_{j0} \sim N(0,1)$, cells are assigned to $K^*$ clusters with equal
+probability and, for each cluster $k \ge 2$, a block of 5% of the genes has its
+log-mean increased by $\beta^*$:
+$\log \Lambda_{ij} = \beta_{j0} + \beta^* \, 1\{\text{cell } i \text{ in cluster } k,\ \text{gene } j \text{ in block } k\}$.
+
+Counts are $X_{ij} \sim NB(\Lambda_{ij}, b_j)$ with $b_j = \bar\Lambda_j / \tau$, so
+that $\text{Var}(X_{ij}) = \Lambda_{ij} + \Lambda_{ij}^2 / b_j \approx \Lambda_{ij}(1+\tau)$.
+R's `rnbinom()` uses (size, prob): from mean $\mu$ and variance
+$\mu + \mu^2/b$ we get size $= b$ and prob $= b/(b+\mu)$.
+
+```{r sim-data}
+sim_data <- function(Kstar, beta_star, tau) {
+  beta0     <- rnorm(p)
+  clusters  <- sample(Kstar, n, replace = TRUE)
+  logLambda <- matrix(beta0, n, p, byrow = TRUE)
+  block     <- 0.05 * p                       # 10 marker genes per cluster
+  marker    <- rep(FALSE, p)
+  if (Kstar > 1) {
+    for (k in 2:Kstar) {
+      genes <- (k - 2) * block + 1:block
+      logLambda[clusters == k, genes] <- logLambda[clusters == k, genes] + beta_star
+      marker[genes] <- TRUE
+    }
+  }
+  Lambda <- exp(logLambda)
+
+  if (tau == 0) {                             # no overdispersion: Poisson
+    b <- rep(Inf, p)
+    X <- matrix(rpois(n * p, Lambda), n, p)
+  } else {
+    b <- colMeans(Lambda) / tau
+    B <- matrix(b, n, p, byrow = TRUE)
+    X <- matrix(rnbinom(n * p, size = B, prob = B / (B + Lambda)), n, p)
+  }
+  list(X = X, clusters = clusters, b = b, marker = marker)
+}
+```
+
+A quick look at one dataset per $\tau$: gene-wise mean and variance on the log
+scale, as in Lab 1. The dashed line is the Poisson case (variance = mean).
+
+```{r mean-variance, fig.width = 9, fig.height = 3.5}
+set.seed(seed)
+par(mfrow = c(1, 3))
+for (tau in tau_grid) {
+  X <- sim_data(Kstar = 2, beta_star = 2, tau = tau)$X
+  plot(log(colMeans(X)), log(apply(X, 2, var)), pch = 19, cex = 0.5,
+       xlab = "log mean", ylab = "log variance", main = paste("tau =", tau))
+  abline(0, 1, lty = 2, col = "red")
+}
+```
+
+## Count splitting
+
+We use `countsplit()` as in the package tutorials. With `overdisps = NULL` it does
+Poisson count splitting; with the $b_j$ it does negative binomial count splitting.
+A gene with $b_j = \infty$ (Poisson) is given a very large $b_j$, for which the
+beta-binomial is a binomial.
+
+```{r split}
+split_counts <- function(X, b) {
+  od    <- if (all(is.infinite(b))) NULL else pmin(b, 1e8)
+  folds <- countsplit(X, folds = 2, epsilon = c(eps, 1 - eps), overdisps = od)
+  list(as.matrix(folds[[1]]), as.matrix(folds[[2]]))
+}
+```
+
+For NBCS-est we estimate $b_j$ with `sctransform::vst()` on the full matrix,
+as in Appendix C of the article. This has to be done before splitting, because
+the splitting itself needs $b_j$. It uses no cluster labels, so it is not double
+dipping. Genes that `sctransform` does not fit are treated as Poisson.
+
+```{r estimate-b}
+estimate_b <- function(X) {
+  Xt <- t(X)                                  # sctransform wants genes x cells
+  dimnames(Xt) <- list(paste0("g", 1:p), paste0("c", 1:n))
+  fit <- tryCatch(vst(Xt, verbosity = 0), error = function(e) NULL)
+  b   <- setNames(rep(Inf, p), rownames(Xt))
+  if (!is.null(fit)) {
+    theta    <- fit$model_pars_fit[, "theta"]
+    b[names(theta)] <- theta
+  }
+  unname(b)
+}
+```
+
+## Clustering and choice of K
+
+k-means is run on $\log(X^{(m)} + 1)$ for $K = 1, \dots, K_{max}$; the same fits are
+then used by three rules to choose $K$:
+
+- **oracle**: $K = K^*$. Not available in practice, it is our best case. When
+  $K^* = 1$ we use $K = 2$, as in Example 1 of the article: with no real
+  clusters, two independent folds should give ARI close to 0.
+- **silhouette**: the $K$ with the largest average silhouette width, as in
+  lecture 16 (slides 56-57). It uses one fold only and it cannot choose $K = 1$.
+- **cs_mse**: Algorithm 3 of the article. Clusters are estimated on one fold and
+  the within-cluster error is computed on the other fold; we choose the $K$ with
+  the smallest error. It can choose $K = 1$.
+
+```{r kmeans}
+kmeans_path <- function(Xf) {
+  Y <- log1p(Xf)
+  Y <- Y[, apply(Y, 2, var) > 0]              # drop constant genes
+  fits <- lapply(2:K_max, function(k)
+    kmeans(Y, centers = k, nstart = nstart, iter.max = 50)$cluster)
+  c(list(rep(1, n)), fits)                    # element k = clustering with K = k
+}
+
+# Within-cluster error on the test fold (Algorithm 3, same idea as cluster.sse()
+# in the countsplit cross-validation tutorial)
+cluster_sse <- function(train, test, clusters, eps_train) {
+  means <- rowsum(train, clusters) / as.vector(table(clusters))
+  pred  <- (1 - eps_train) / eps_train * means[as.character(clusters), , drop = FALSE]
+  sum((log1p(test) - log1p(pred))^2)
+}
+
+choose_K <- function(rule, path, train, test, eps_train, Kstar, d) {
+  if (rule == "oracle") return(max(2, Kstar))
+  if (rule == "silhouette") {
+    sil <- sapply(2:K_max, function(k) mean(silhouette(path[[k]], d)[, "sil_width"]))
+    return((2:K_max)[which.max(sil)])
+  }
+  sse <- sapply(path, function(cl) cluster_sse(train, test, cl, eps_train))
+  which.min(sse)
+}
+```
+
+## One replicate
+
+For one simulated dataset we split it with the three methods, cluster each fold,
+choose $K$ with each rule and store:
+
+- `ARI_folds`: ARI between the clusterings of fold 1 and fold 2 (reproducibility);
+- `ARI_true1`, `ARI_true2`: ARI between each fold and the true clusters (accuracy);
+- `K1`, `K2`: number of clusters chosen in each fold;
+- `cor_null`: mean correlation between the two folds on the genes with no
+  cluster effect, to compare with Theorem 3.
+
+```{r one-replicate}
+one_dataset <- function(tau, Kstar, beta_star) {
+  dat <- sim_data(Kstar, beta_star, tau)
+  out <- NULL
+  for (m in methods) {
+    b <- switch(m,
+                "PCS"        = rep(Inf, p),
+                "NBCS-known" = dat$b,
+                "NBCS-est"   = estimate_b(dat$X))
+    f    <- split_counts(dat$X, b)
+    path <- lapply(f, kmeans_path)
+    d    <- lapply(f, function(x) dist(log1p(x)))
+    rho  <- mean(sapply(which(!dat$marker), function(j) suppressWarnings(
+              cor(f[[1]][, j], f[[2]][, j]))), na.rm = TRUE)   # NA only for all-zero genes
+
+    for (r in K_rules) {
+      K1 <- choose_K(r, path[[1]], f[[1]], f[[2]], eps,     Kstar, d[[1]])
+      K2 <- choose_K(r, path[[2]], f[[2]], f[[1]], 1 - eps, Kstar, d[[2]])
+      c1 <- path[[1]][[K1]]
+      c2 <- path[[2]][[K2]]
+      out <- rbind(out, data.frame(
+        tau = tau, Kstar = Kstar, beta = beta_star, method = m, K_rule = r,
+        K1 = K1, K2 = K2,
+        ARI_folds = adjustedRandIndex(c1, c2),
+        ARI_true1 = adjustedRandIndex(c1, dat$clusters),
+        ARI_true2 = adjustedRandIndex(c2, dat$clusters),
+        cor_null  = rho))
+    }
+  }
+  out
+}
+```
+
+## Checks before the simulation
+
+Three checks on large samples: the NB has the mean and variance we want, the
+two folds add up to $X$, and the correlation between folds is the one given by
+Theorem 3 (PCS) and Theorem 2 (NBCS, correlation 0). For $\epsilon = 0.5$
+Theorem 3 gives $\text{Cor} = \tau / (2 + \tau)$ on genes with no cluster effect.
+
+```{r checks}
+set.seed(1)
+mu <- 5; tau <- 1; b <- mu / tau
+x  <- rnbinom(2e5, size = b, prob = b / (b + mu))
+c(mean = mean(x), target_mean = mu, var = var(x), target_var = mu + mu^2 / b)
+
+X <- matrix(rnbinom(2e4 * 5, size = b, mu = mu), ncol = 5)
+f_pcs  <- split_counts(X, rep(Inf, 5))
+f_nbcs <- split_counts(X, rep(b, 5))
+all(f_pcs[[1]] + f_pcs[[2]] == X)
+c(PCS  = mean(diag(cor(f_pcs[[1]],  f_pcs[[2]]))),  theory_PCS = tau / (2 + tau),
+  NBCS = mean(diag(cor(f_nbcs[[1]], f_nbcs[[2]]))), theory_NBCS = 0)
+```
+
+## Running the simulation
+
+When $K^* = 1$ there are no marker genes, so $\beta^*$ plays no role and we
+simulate only one value of $\beta^*$. Each dataset gets its own seed
+(`seed + i`), so the results do not depend on the number of cores.
+
+```{r run}
+grid <- expand.grid(rep = 1:nsim, beta = beta_grid, Kstar = K_grid, tau = tau_grid)
+grid <- grid[grid$Kstar > 1 | grid$beta == beta_grid[1], ]
+nrow(grid)                                    # number of simulated datasets
+
+if (file.exists(res_file) && !rerun) {
+  res <- readRDS(res_file)
+} else {
+  run_one <- function(i) {
+    set.seed(seed + i)
+    one_dataset(grid$tau[i], grid$Kstar[i], grid$beta[i])
+  }
+  t0 <- Sys.time()
+  cl <- makeCluster(max(1, detectCores() - 1))        # PSOCK: works on Windows
+  clusterExport(cl, ls())
+  clusterEvalQ(cl, { library(countsplit); library(sctransform)
+                     library(mclust); library(cluster) })
+  res <- do.call(rbind, parLapplyLB(cl, seq_len(nrow(grid)), run_one))
+  stopCluster(cl)
+  elapsed <- difftime(Sys.time(), t0, units = "mins")
+  saveRDS(res, res_file)
+  writeLines(paste("Simulation running time:", round(elapsed, 1), "minutes"), time_file)
+}
+dim(res)
+readLines(time_file)                          # time of the simulation (also when loaded from file)
+```
+
+## Summary
+
+For each scenario we average over the `nsim` replicates and we compute the
+Monte Carlo standard error, $SD/\sqrt{nsim}$ (Morris et al., 2019). We also
+compute:
+
+- `K_correct`: proportion of folds where the chosen $K$ equals $K^*$;
+- `both_K1`: proportion of replicates where both folds chose $K = 1$. In that case
+  the two clusterings are identical (everything in one cluster) and the ARI is 1
+  by convention: the two folds agree that there are no clusters.
+- `ARI_folds_noK1`: `ARI_folds` without those replicates. It is `NA` when
+  all the replicates of a scenario have $K = 1$ in both folds, because then there
+  is nothing left to average.
+
+```{r summary}
+res$K_correct <- ((res$K1 == res$Kstar) + (res$K2 == res$Kstar)) / 2
+res$both_K1   <- res$K1 == 1 & res$K2 == 1
+
+keys    <- c("tau", "Kstar", "beta", "method", "K_rule")
+metrics <- c("ARI_folds", "ARI_true1", "ARI_true2", "K_correct", "both_K1", "cor_null")
+
+summ <- aggregate(res[, metrics], res[, keys], mean)
+mcse <- aggregate(res[, metrics], res[, keys], function(x) sd(x) / sqrt(length(x)))
+names(mcse)[-(1:5)] <- paste0(metrics, "_mcse")
+summ <- merge(summ, mcse, by = keys)
+
+noK1 <- aggregate(ARI_folds ~ tau + Kstar + beta + method + K_rule,
+                  data = res[!res$both_K1, ], FUN = mean)
+names(noK1)[6] <- "ARI_folds_noK1"
+summ <- merge(summ, noK1, by = keys, all.x = TRUE)
+
+write.csv(summ, file.path(out_dir, "results_summary.csv"), row.names = FALSE)
+```
+
+The most important scenario is $K^* = 1$ (no clusters). With the oracle rule
+both folds are forced into 2 clusters, so any ARI above 0 is spurious.
+
+```{r null-table}
+null <- summ[summ$Kstar == 1 & summ$K_rule == "oracle", ]
+knitr::kable(null[order(null$tau, null$method),
+                  c("tau", "method", "ARI_folds", "ARI_folds_mcse", "cor_null")],
+             digits = 3, row.names = FALSE)
+```
+
+## Figures
+
+One figure per metric and per rule for $K$: rows are $K^*$, columns are $\tau$.
+For $K^* = 1$ the single value is drawn as a flat line, since $\beta^*$ has no role.
+The band is $\pm 1.96$ Monte Carlo standard errors.
+
+```{r plot-function}
+plot_metric <- function(metric, rule, ylab) {
+  d <- summ[summ$K_rule == rule, ]
+  k1 <- d[d$Kstar == 1, ]
+  d <- rbind(d[d$Kstar > 1, ],                 # repeat the K* = 1 row over beta
+             do.call(rbind, lapply(beta_grid, function(bb) transform(k1, beta = bb))))
+  if (metric %in% c("ARI_true1", "ARI_true2")) d <- d[d$Kstar > 1, ]  # truth has 1 cluster
+  se <- d[[paste0(metric, "_mcse")]]
+  if (is.null(se)) se <- 0
+  d$y  <- d[[metric]]
+  d$lo <- d$y - 1.96 * se
+  d$hi <- d$y + 1.96 * se
+  ggplot(d[!is.na(d$y), ], aes(beta, y, colour = method, fill = method)) +
+    geom_hline(yintercept = 0, colour = "grey70") +
+    geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.15, colour = NA) +
+    geom_line() + geom_point(size = 1.2) +
+    facet_grid(Kstar ~ tau, labeller = label_both) +
+    labs(x = expression(beta^"*"), y = ylab, colour = NULL, fill = NULL,
+         title = paste("K chosen by:", rule)) +
+    theme_bw() + theme(legend.position = "bottom")
+}
+
+save_plot <- function(g, name) ggsave(file.path(out_dir, name), g, width = 9, height = 8, dpi = 150)
+```
+
+### Reproducibility: ARI between the two folds
+
+```{r ari-folds}
+for (r in K_rules) {
+  g <- plot_metric("ARI_folds", r, "ARI fold 1 vs fold 2")
+  print(g); save_plot(g, paste0("ARI_folds_", r, ".png"))
+}
+g <- plot_metric("ARI_folds_noK1", "cs_mse", "ARI fold 1 vs fold 2, without K = 1 in both folds")
+print(g); save_plot(g, "ARI_folds_noK1_cs_mse.png")
+```
+
+### Accuracy: ARI between each fold and the truth
+
+```{r ari-true}
+for (r in K_rules) {
+  g <- plot_metric("ARI_true1", r, "ARI fold 1 vs true clusters")
+  print(g); save_plot(g, paste0("ARI_true1_", r, ".png"))
+  save_plot(plot_metric("ARI_true2", r, "ARI fold 2 vs true clusters"),
+            paste0("ARI_true2_", r, ".png"))   # fold 2 is identical in distribution
+}
+```
+
+### Choice of K
+
+```{r k-correct}
+for (r in c("silhouette", "cs_mse")) {
+  g <- plot_metric("K_correct", r, "Proportion of folds with K = K*")
+  print(g); save_plot(g, paste0("K_correct_", r, ".png"))
+}
+```
+
+### Correlation between folds (Theorem 3)
+
+Bars are the simulated correlations on the genes with no cluster effect, crosses
+are the theoretical values: $\tau/(2+\tau)$ for PCS and 0 for NBCS with the true $b_j$.
+
+```{r correlation, fig.width = 7, fig.height = 5}
+d <- aggregate(cor_null ~ tau + method, data = res[res$K_rule == "oracle", ], mean)
+d$theory <- ifelse(d$method == "PCS", d$tau / (2 + d$tau),
+                   ifelse(d$method == "NBCS-known", 0, NA))
+g <- ggplot(d, aes(factor(tau), cor_null, fill = method)) +
+  geom_col(position = position_dodge(0.8), width = 0.7) +
+  geom_point(aes(y = theory), position = position_dodge(0.8), shape = 4, size = 3, na.rm = TRUE) +
+  labs(x = expression(tau), y = "Correlation between folds (null genes)", fill = NULL) +
+  theme_bw() + theme(legend.position = "bottom")
+g
+save_plot(g, "fold_correlation_theorem3.png")
+```
+
+# Part 2: Type 1 error of differential expression after clustering
+
+## Question
+
+After clustering the cells we often test which genes are differentially expressed
+(DE) between the clusters. If the same counts are used for both steps (*double
+dipping*, lecture 17), the clusters are chosen to be as different as possible and
+the p-values are too small even for genes that do not differ. This part checks
+which of four methods gives valid p-values on **null genes**, that is genes with the
+same expected expression in all cells. It extends Figure 6 of the article, which
+uses only $K^* = 2$ and $\tau \in \{1, 5\}$. The methods are those of Section 4.3.1
+of the article:
+
+| Method | $X^{train}$ (clustering) | $X^{test}$ (DE test) | $b'_j$ used to split |
+|:--|:--|:--|:--|
+| Naive | $X$ | $X$ | no split |
+| PCS | $X^{(1)}$ | $X^{(2)}$ | $\infty$ (Poisson) |
+| NBCS-known | $X^{(1)}$ | $X^{(2)}$ | true $b_j$ |
+| NBCS-est | $X^{(1)}$ | $X^{(2)}$ | $\hat b_j$ from `sctransform` |
+
+Workflow for each replicate:
+
+a. simulate $X$ with `sim_data()`, **the same function as in Part 1, not modified**;
+b. split $X$ into $X^{(1)}$ and $X^{(2)}$ (or $X^{(1)} = X^{(2)} = X$ for Naive);
+c. k-means with $K = K^*$ on $\log(X^{(1)} + 1)$, which gives $\hat L$;
+d. for each null gene, negative binomial GLM of $X^{(2)}_j$ on $\hat L$ (Algorithm 4);
+e. store the p-values of the null genes.
+
+```{r de-parameters}
+library(MASS)                   # glm.nb()
+
+p <- 40                         # genes, as in Figure 6 (Part 1 used 200; n and eps do not change)
+
+de_methods   <- c("Naive", "PCS", "NBCS-known", "NBCS-est")
+de_K_grid    <- c(2, 5, 10)
+de_beta_grid <- seq(0, 3, by = 0.5)
+de_nsim      <- if (quick) 2 else 100   # datasets per scenario, as in Part 1
+alpha        <- 0.05
+n_cores      <- max(1, detectCores() - 4)
+if (quick) de_beta_grid <- c(0, 2)
+```
+
+## Which genes are null: two designs
+
+`sim_data()` follows Section 4.1 of the article: each cluster $k \ge 2$ has its own
+block of 5% of the genes, that is 2 genes out of 40. So the number of marker genes
+is $2(K^* - 1)$, and "2 marker genes and 38 null genes" is true only for $K^* = 2$,
+the only case in Figure 6. We therefore use two designs.
+
+- **Design A (main)**: `sim_data()` exactly as it is. The null genes are 38, 32 and
+  22 for $K^* = 2, 5, 10$.
+- **Design B (check)**: always 2 marker genes and 38 null genes. The $\beta$ matrix is
+  filled as in the article but stops after the first block, so only cluster 2 has
+  markers and clusters $3, \dots, K^*$ have the same expression as cluster 1. For
+  $K^* = 2$ it is the same as Design A, so we run it only for $K^* = 5, 10$.
+
+```{r sim-data-2markers}
+# Same as sim_data(), but only the first block of marker genes is filled
+sim_data_2markers <- function(Kstar, beta_star, tau) {
+  beta0     <- rnorm(p)
+  clusters  <- sample(Kstar, n, replace = TRUE)
+  logLambda <- matrix(beta0, n, p, byrow = TRUE)
+  genes     <- 1:(0.05 * p)                   # the only marker genes: 1 and 2
+  logLambda[clusters == 2, genes] <- logLambda[clusters == 2, genes] + beta_star
+  marker    <- seq_len(p) %in% genes
+  Lambda    <- exp(logLambda)
+
+  if (tau == 0) {
+    b <- rep(Inf, p)
+    X <- matrix(rpois(n * p, Lambda), n, p)
+  } else {
+    b <- colMeans(Lambda) / tau
+    B <- matrix(b, n, p, byrow = TRUE)
+    X <- matrix(rnbinom(n * p, size = B, prob = B / (B + Lambda)), n, p)
+  }
+  list(X = X, clusters = clusters, b = b, marker = marker)
+}
+
+# Number of null genes in each design
+sapply(de_K_grid, function(K) c(Kstar = K, A = sum(!sim_data(K, 1, 1)$marker),
+                                B = sum(!sim_data_2markers(K, 1, 1)$marker)))
+
+# With K* = 2 and the same seed the two functions give the same dataset
+set.seed(1); dA <- sim_data(2, 1.5, 5)
+set.seed(1); dB <- sim_data_2markers(2, 1.5, 5)
+identical(dA, dB)
+```
+
+## The test
+
+With two clusters Algorithm 4 reports the Wald p-value of the slope. With $K^* > 2$
+clusters $\hat L$ is a factor with $K^* - 1$ coefficients and the null hypothesis is
+$H_0: \beta_{j2} = \dots = \beta_{jK^*} = 0$. We use the Wald test of all the
+coefficients together, $W = \hat\beta^\top \hat V^{-1} \hat\beta \sim \chi^2_{K^*-1}$,
+which gives exactly the p-value of Algorithm 4 when $K^* = 2$. This keeps one p-value
+per gene for every $K^*$.
+
+The Wald test can be poor when a cluster has almost no counts for a gene (the
+estimate of the log-mean goes to $-\infty$ and its standard error explodes; Hauck
+and Donner, 1977). For this reason we also store the likelihood ratio test (LRT)
+of the same hypothesis and use it as a check.
+
+As in the authors' code, a gene that is constant in the test set, or whose GLM gives
+an error, has p-value `NA`. We count these cases below.
+
+The covariate is a grouping factor, so the maximum likelihood estimates of the means are
+the group means, whatever the value of the overdispersion $\theta$. The model of
+`glm.nb()` can then be computed without iterations between means and $\theta$: we take
+the group means $\hat\mu_k$, estimate $\theta$ with `theta.ml()` (the function used inside
+`glm.nb()`) and use the information of $\log\hat\mu_k$, $w_k = n_k\hat\mu_k / (1 + \hat\mu_k/\hat\theta)$.
+The Wald statistic becomes $W = \sum_k w_k (\log\hat\mu_k - \bar\eta)^2$, with $\bar\eta$ the
+mean of $\log\hat\mu_k$ weighted by $w_k$. It is the same test, but much faster, so we can
+use more replicates.
+
+```{r de-test}
+# NB GLM of y on a grouping factor: Wald and LRT p-values of "no difference between groups"
+nb_fit <- function(y, mu) {
+  mu    <- pmax(mu, 1e-10)                                 # clusters with no counts, as glm.nb()
+  theta <- tryCatch(suppressWarnings(as.numeric(theta.ml(y, mu, limit = 25))), error = function(e) NA)
+  c(theta = theta, loglik = sum(dnbinom(y, size = theta, mu = mu, log = TRUE)))
+}
+
+de_test <- function(y, cluster) {
+  if (length(unique(y)) == 1) return(c(wald = NA, lrt = NA))
+  g    <- as.integer(factor(cluster))
+  nk   <- tabulate(g)
+  mk   <- as.vector(rowsum(y, g)) / nk                     # group means = MLE
+  df   <- length(nk) - 1
+  fit1 <- nb_fit(y, mk[g])
+  fit0 <- nb_fit(y, rep(mean(y), length(y)))
+  w    <- nk * mk / (1 + mk / fit1[["theta"]])             # 0 if a cluster has no counts
+  eta  <- ifelse(mk > 0, log(mk), 0)
+  W    <- sum(w * (eta - sum(w * eta) / sum(w))^2)
+  LR   <- max(0, 2 * (fit1[["loglik"]] - fit0[["loglik"]]))
+  c(wald = pchisq(W, df, lower.tail = FALSE), lrt = pchisq(LR, df, lower.tail = FALSE))
+}
+```
+
+Checks. First, our p-values are compared with those of `glm.nb()` on the genes of
+simulated datasets (all $\tau$ and $K^*$, clusters estimated by k-means); for
+$K^* = 2$ the reference is the p-value printed by `summary()`. Second, on data whose
+groups are assigned at random the test must reject about 5% of the times.
+
+```{r de-test-check}
+glmnb_test <- function(y, cluster) {                       # reference: MASS::glm.nb()
+  fit1 <- suppressWarnings(glm.nb(y ~ factor(cluster)))
+  fit0 <- suppressWarnings(glm.nb(y ~ 1))
+  b    <- coef(fit1)[-1]
+  wald <- if (length(b) == 1) summary(fit1)$coefficients[2, 4] else
+            pchisq(sum(b * solve(vcov(fit1)[-1, -1], b)), length(b), lower.tail = FALSE)
+  c(wald = wald, lrt = pchisq(max(0, fit1$twologlik - fit0$twologlik), length(b), lower.tail = FALSE))
+}
+set.seed(3)
+comparison <- NULL
+for (tau in tau_grid) for (K in de_K_grid) {
+  X  <- sim_data(K, 1, tau)$X
+  L  <- kmeans(log1p(X), K, nstart = nstart, iter.max = 50)$cluster
+  js <- which(apply(X, 2, function(x) length(unique(x))) > 1)
+  d  <- abs(sapply(js, function(j) de_test(X[, j], L)) - sapply(js, function(j) glmnb_test(X[, j], L)))
+  comparison <- rbind(comparison, data.frame(tau = tau, Kstar = K, genes = length(js),
+                        max_diff_wald = max(d["wald", ]), max_diff_lrt = max(d["lrt", ])))
+}
+knitr::kable(comparison, digits = 6, caption = "Largest difference between our p-values and glm.nb()")
+
+pv <- replicate(5000, de_test(rnbinom(n, mu = 2, size = 2), sample(5, n, replace = TRUE)))
+rowMeans(pv <= alpha)                                      # close to 0.05
+```
+
+## One replicate
+
+The four methods are applied to the **same** dataset, so differences between methods
+are not due to different data. k-means uses the same settings as Part 1.
+
+```{r de-one-dataset}
+cluster_cells <- function(Xf, K) {
+  Y <- log1p(Xf)
+  Y <- Y[, apply(Y, 2, var) > 0]              # drop constant genes, as in kmeans_path()
+  kmeans(Y, centers = K, nstart = nstart, iter.max = 50)$cluster
+}
+
+de_one_dataset <- function(tau, Kstar, beta_star, rep, simulate) {
+  dat  <- simulate(Kstar, beta_star, tau)
+  null <- which(!dat$marker)
+  do.call(rbind, lapply(de_methods, function(m) {
+    b <- switch(m, "Naive"      = NULL,
+                   "PCS"        = rep(Inf, p),
+                   "NBCS-known" = dat$b,
+                   "NBCS-est"   = estimate_b(dat$X))
+    f    <- if (m == "Naive") list(dat$X, dat$X) else split_counts(dat$X, b)
+    Lhat <- cluster_cells(f[[1]], Kstar)                          # train: clustering
+    pv   <- sapply(null, function(j) de_test(f[[2]][, j], Lhat))  # test: DE
+    data.frame(tau = tau, Kstar = Kstar, beta = beta_star, rep = rep, method = m,
+               gene = null, p_wald = pv["wald", ], p_lrt = pv["lrt", ],
+               min_count = sapply(null, function(j) min(rowsum(f[[2]][, j], Lhat))),
+               ARI_true  = adjustedRandIndex(Lhat, dat$clusters),
+               b_missing = if (m == "NBCS-est") sum(is.infinite(b)) else 0)
+  }))
+}
+```
+
+## Running the simulation
+
+There are $3 \times 3 \times 7 = 63$ scenarios for Design A. Each dataset has its own
+seed, different from those of Part 1, so results do not depend on the number of cores.
+Results are saved and loaded as in Part 1.
+
+```{r de-run}
+run_de <- function(K_values, simulate, name, seed_base) {
+  tag  <- if (quick) "_quick" else ""
+  file <- file.path(out_dir, paste0(name, tag, ".rds"))
+  if (file.exists(file) && !rerun) return(readRDS(file))
+  g  <- expand.grid(rep = 1:de_nsim, beta = de_beta_grid, Kstar = K_values, tau = tau_grid)
+  t0 <- Sys.time()
+  cl <- makeCluster(n_cores)
+  on.exit(stopCluster(cl))
+  clusterExport(cl, c("n", "p", "eps", "nstart", "de_methods", "split_counts", "estimate_b",
+                      "nb_fit", "de_test", "cluster_cells", "de_one_dataset"), envir = globalenv())
+  clusterEvalQ(cl, { library(countsplit); library(sctransform); library(mclust); library(MASS) })
+  out <- parLapplyLB(cl, seq_len(nrow(g)), function(i, g, simulate, seed_base) {
+    set.seed(seed_base + i)
+    de_one_dataset(g$tau[i], g$Kstar[i], g$beta[i], g$rep[i], simulate)
+  }, g = g, simulate = simulate, seed_base = seed_base)
+  out <- do.call(rbind, out)
+  attr(out, "minutes") <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+  saveRDS(out, file)
+  out
+}
+
+de_A <- run_de(de_K_grid, sim_data, "de_designA", 4e5)
+de_B <- run_de(setdiff(de_K_grid, 2), sim_data_2markers, "de_designB", 5e5)
+de_A$method <- factor(de_A$method, levels = de_methods)
+de_B$method <- factor(de_B$method, levels = de_methods)
+
+c(p_values_A = nrow(de_A), p_values_B = nrow(de_B),
+  minutes_A = round(attr(de_A, "minutes"), 1), minutes_B = round(attr(de_B, "minutes"), 1))
+```
+
+Failures: genes with `NA` p-value (constant in the test set), genes for which
+`sctransform` gave no estimate (treated as Poisson), and replicates per scenario.
+
+```{r de-quality}
+quality <- function(d) c(p_values = nrow(d), NA_wald = sum(is.na(d$p_wald)), NA_lrt = sum(is.na(d$p_lrt)),
+  datasets_with_missing_b = nrow(unique(d[d$b_missing > 0, c("tau", "Kstar", "beta", "rep")])),
+  min_reps = min(tapply(d$rep, d[c("tau", "Kstar", "beta", "method")], function(r) length(unique(r)))))
+rbind(A = quality(de_A), B = quality(de_B))
+stopifnot(mean(is.na(de_A$p_wald)) < 0.01, mean(is.na(de_B$p_wald)) < 0.01)
+```
+
+## Type 1 error rate: how it is computed
+
+The Type 1 error rate is the proportion of null-gene p-values $\le 0.05$. The null genes
+of one dataset share the same estimated clusters, so their p-values are not independent.
+For this reason we compute the rate inside each dataset, average over the datasets and
+take the Monte Carlo standard error (MCSE) between datasets, $SD/\sqrt{\text{number of datasets}}$.
+Treating all the p-values as independent would give standard errors that are too small.
+
+In the tables each cell is *rate (MCSE)*. A star marks a rate that is above 0.05 by
+more than 1.96 MCSE, that is a method that does **not** control the Type 1 error there.
+There are many cells, so an isolated star with a rate close to 0.05 can be due to chance.
+
+```{r de-rates}
+type1 <- function(d, by, p_col = "p_wald") {
+  d$reject <- d[[p_col]] <= alpha
+  unit <- c("tau", "Kstar", "beta", "rep", "method")
+  one  <- aggregate(d["reject"], d[unit], mean, na.rm = TRUE)      # one rate per dataset
+  out  <- aggregate(one["reject"], one[by], mean)
+  out$mcse <- aggregate(one["reject"], one[by], function(x) sd(x) / sqrt(length(x)))$reject
+  names(out)[names(out) == "reject"] <- "rate"
+  out[do.call(order, unname(out[by])), ]
+}
+
+type1_table <- function(r, caption) {                              # one column per method
+  r$cell <- sprintf("%.3f (%.3f)%s", r$rate, r$mcse, ifelse(r$rate - 1.96 * r$mcse > alpha, "*", ""))
+  w <- reshape(r[c("tau", "Kstar", "method", "cell")], idvar = c("tau", "Kstar"),
+               timevar = "method", direction = "wide")
+  names(w) <- sub("^cell\\.", "", names(w))
+  names(w)[2] <- "K*"
+  knitr::kable(w, row.names = FALSE, align = "rrrrrr", caption = caption)
+}
+
+rates_all  <- type1(de_A, c("tau", "Kstar", "method"))
+rates_beta <- type1(de_A, c("tau", "Kstar", "beta", "method"))
+write.csv(rates_all,  file.path(out_dir, "type1_aggregated.csv"),  row.names = FALSE)
+write.csv(rates_beta, file.path(out_dir, "type1_stratified.csv"), row.names = FALSE)
+```
+
+## Table 1: aggregated over all the values of $\beta^*$
+
+```{r de-table-aggregated}
+type1_table(rates_all, "Type 1 error rate at alpha = 0.05, averaged over beta* = 0, 0.5, ..., 3 (Design A)")
+```
+
+## Table 2: stratified by $\beta^*$
+
+```{r de-table-stratified, results = "asis"}
+for (bb in de_beta_grid)
+  print(type1_table(rates_beta[rates_beta$beta == bb, ],
+                    paste0("Type 1 error rate at alpha = 0.05, beta* = ", bb, " (Design A)")))
+```
+
+The same numbers in one figure (band: $\pm 1.96$ MCSE; dashed line: nominal level 0.05).
+
+```{r de-rate-plot}
+# colours of Figure 6 of the article; line types help when lines overlap or in grey print
+de_colours <- c("Naive" = "#E69F00", "PCS" = "#009E73", "NBCS-known" = "#0072B2", "NBCS-est" = "#CC79A7")
+de_lines   <- c("Naive" = "solid", "PCS" = "solid", "NBCS-known" = "solid", "NBCS-est" = "22")
+de_facets  <- facet_grid(Kstar ~ tau, labeller = labeller(
+  Kstar = function(x) paste("K* =", x),
+  tau   = function(x) paste0("tau = ", x, c("0" = " (Poisson)", "1" = " (mild)", "5" = " (severe)")[x])))
+de_style   <- list(scale_colour_manual(values = de_colours), scale_linetype_manual(values = de_lines),
+                   de_facets, theme_bw(),
+                   theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm")))
+
+g <- ggplot(rates_beta, aes(beta, rate, colour = method, linetype = method)) +
+  geom_hline(yintercept = alpha, linetype = "dashed", colour = "grey30") +
+  geom_ribbon(aes(ymin = rate - 1.96 * mcse, ymax = rate + 1.96 * mcse, fill = method),
+              alpha = 0.2, colour = NA, show.legend = FALSE) +
+  geom_line(linewidth = 0.8) + geom_point(size = 1.4, show.legend = FALSE) +
+  scale_fill_manual(values = de_colours) + de_style +
+  labs(x = expression(beta^"*"), y = "Type 1 error rate (null genes)", colour = NULL, linetype = NULL)
+print(g); save_plot(g, "type1_vs_beta.png")
+```
+
+## QQ-plots of the p-values of the null genes
+
+If a method is valid, the p-values of the null genes are Uniform(0,1) and the curve follows
+the diagonal. A curve **below** the diagonal means p-values that are too small (too many false
+positives), a curve above it means a conservative test. The curves join 200 quantiles of all
+the p-values of the panel, instead of a random subset of points as in the article.
+
+```{r de-qq-function}
+qq_grid <- function(d, title, p_col = "p_wald") {
+  u  <- ppoints(200)
+  d  <- d[!is.na(d[[p_col]]), ]
+  qq <- do.call(rbind, lapply(split(d, d[c("tau", "Kstar", "method")], drop = TRUE), function(s)
+    data.frame(s[1, c("tau", "Kstar", "method")], theoretical = u,
+               sample = quantile(s[[p_col]], u, names = FALSE), row.names = NULL)))
+  ggplot(qq, aes(theoretical, sample, colour = method, linetype = method)) +
+    geom_abline(intercept = 0, slope = 1, colour = "black", linewidth = 0.4) +
+    geom_line(linewidth = 1) + de_style +
+    coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+    labs(x = "Unif(0,1) quantiles", y = "Quantiles of the null-gene p-values",
+         colour = NULL, linetype = NULL, title = title)
+}
+```
+
+### Figure A: aggregated over all the values of $\beta^*$
+
+```{r de-qq-aggregated}
+g <- qq_grid(de_A, "Null genes, all values of beta* together")
+print(g); save_plot(g, "QQ_aggregated.png")
+```
+
+### Figures B: one grid for each value of $\beta^*$
+
+```{r de-qq-stratified}
+for (bb in de_beta_grid) {
+  g <- qq_grid(de_A[de_A$beta == bb, ], paste("Null genes, beta* =", bb))
+  print(g); save_plot(g, paste0("QQ_beta_", bb, ".png"))
+}
+```
+
+## Checks
+
+### Wald test or likelihood ratio test
+
+```{r de-lrt}
+type1_table(type1(de_A, c("tau", "Kstar", "method"), "p_lrt"),
+            "Type 1 error rate with the likelihood ratio test (Design A, all beta*)")
+
+# NBCS-known: does the level depend on clusters with few counts for the gene?
+k <- de_A[de_A$method == "NBCS-known", ]
+k$counts <- cut(k$min_count, c(-1, 0, 5, 20, Inf), labels = c("0", "1-5", "6-20", ">20"))
+few <- aggregate(cbind(wald = p_wald <= alpha, lrt = p_lrt <= alpha) ~ counts + Kstar, k, mean)
+few$share_of_tests <- as.vector(prop.table(table(k$counts, k$Kstar), 2))[
+  match(paste(few$counts, few$Kstar), paste(rep(levels(k$counts), 3), rep(de_K_grid, each = 4)))]
+knitr::kable(few, digits = 3, caption = paste("NBCS-known: rejection rate by total count of the gene",
+                                              "in the cluster where it is lowest"))
+```
+
+### Level of the test itself, with no clustering
+
+The labels are drawn at random with $K$ groups of similar size, so they are independent of the
+data by construction. The rejection rate is then the real level of the GLM test on a fold of our
+data. It is the reference for NBCS: a rate equal to this one, even if not exactly 0.05, is due to
+the approximation of the test and not to clustering or splitting. We use $\beta^* = 0$, where all the 40
+genes are null, and the true $b_j$.
+
+```{r de-reference}
+ref_file <- file.path(out_dir, paste0("de_reference", if (quick) "_quick" else "", ".rds"))
+if (file.exists(ref_file) && !rerun) {
+  reference <- readRDS(ref_file)
+} else {
+  set.seed(seed)
+  reference <- expand.grid(Kstar = de_K_grid, tau = tau_grid)
+  reference[c("ref_wald", "ref_lrt", "ref_mcse")] <- t(mapply(function(K, tau) {
+    r <- replicate(if (quick) 5 else 50, {
+      dat <- sim_data(K, 0, tau)
+      f   <- split_counts(dat$X, dat$b)
+      L   <- sample(K, n, replace = TRUE)
+      rowMeans(sapply(1:p, function(j) de_test(f[[2]][, j], L)) <= alpha, na.rm = TRUE)
+    })
+    c(rowMeans(r), sd(r["wald", ]) / sqrt(ncol(r)))
+  }, reference$Kstar, reference$tau))
+  saveRDS(reference, ref_file)
+}
+knitr::kable(reference[c("tau", "Kstar", "ref_wald", "ref_mcse", "ref_lrt")], digits = 3,
+             caption = "Rejection rate of the test with random labels (nominal level 0.05)")
+```
+
+### Design B: always 2 marker genes and 38 null genes
+
+```{r de-designB}
+rates_B <- type1(de_B, c("tau", "Kstar", "method"))
+write.csv(rates_B, file.path(out_dir, "type1_aggregated_designB.csv"), row.names = FALSE)
+write.csv(type1(de_B, c("tau", "Kstar", "beta", "method")),
+          file.path(out_dir, "type1_stratified_designB.csv"), row.names = FALSE)
+type1_table(rates_B, "Type 1 error rate at alpha = 0.05, all beta* (Design B: 38 null genes)")
+g <- qq_grid(de_B, "Design B (2 markers, 38 null genes), all values of beta* together")
+print(g); save_plot(g, "QQ_aggregated_designB.png")
+```
+
+### How well the clusters are estimated
+
+```{r de-ari}
+ari <- aggregate(ARI_true ~ beta + Kstar + tau + method,
+                 unique(de_A[c("tau", "Kstar", "beta", "rep", "method", "ARI_true")]), mean)
+ari <- ari[ari$method %in% c("Naive", "NBCS-known") & ari$beta %in% c(0, 1, 2, 3), ]
+ari$column <- paste0(ari$method, ", beta* = ", ari$beta)
+w <- reshape(ari[c("tau", "Kstar", "column", "ARI_true")], idvar = c("tau", "Kstar"),
+             timevar = "column", direction = "wide")
+names(w) <- sub("^ARI_true\\.", "", names(w))
+knitr::kable(w, digits = 2, row.names = FALSE, caption = "Mean ARI between the estimated and the true clusters")
+```
+
+# Comparison with Figure 6 of the article
+
+Figure 6 of the article [1] has $K^* = 2$ and $\tau \in \{1, 5\}$. The column `article` is the
+conclusion of Section 4.3.2 on the control of the Type 1 error; `rate` and `mcse` are ours;
+`ref_wald` is the level of the same test with random labels.
+
+```{r de-comparison}
+cmp <- merge(rates_all[rates_all$Kstar == 2 & rates_all$tau > 0, ], reference[c("tau", "Kstar", "ref_wald")])
+cmp$article <- ifelse(cmp$method %in% c("Naive", "PCS"), "not controlled", "controlled")
+cmp <- cmp[order(cmp$tau, cmp$method), c("tau", "Kstar", "method", "article", "rate", "mcse", "ref_wald")]
+knitr::kable(cmp, digits = 3, row.names = FALSE, caption = "Comparison with Figure 6 of the article (K* = 2)")
+```
+
+# Running time
+
+Time to knit the whole document. If the results were loaded from file, this is
+much shorter than the simulation times printed above.
+
+```{r total-time}
+total <- difftime(Sys.time(), t_start, units = "mins")
+paste("Total running time of this document:", round(total, 1), "minutes")
+```
+
+```{r session}
+sessionInfo()
+```
+
+# References
+
+**Article, code and documentation**
+
+1. Neufeld A, Popp J, Gao LL, Battle A, Witten D (2023). Negative binomial count
+   splitting for single-cell RNA sequencing data. <https://arxiv.org/abs/2307.12985>
+   (Section 4.1 data, Algorithm 4 and Section 4.3 DE test, Figure 6, Appendix C).
+2. Code of the simulations of the article: <https://github.com/anna-neufeld/nbcs_paper_simulations>.
+   We read `simulation_functions.R`,
+   [`Fig6/run_QQ_smallDim.R`](https://github.com/anna-neufeld/nbcs_paper_simulations/blob/main/Fig6/run_QQ_smallDim.R) and
+   [`Fig6/make_fig_mainQQ.R`](https://github.com/anna-neufeld/nbcs_paper_simulations/blob/main/Fig6/make_fig_mainQQ.R).
+3. countsplit tutorial on differential expression (naive method, PCS and NBCS, uniform QQ-plots):
+   <https://anna-neufeld.github.io/countsplit.tutorials/articles/countsplit_tutorial.html>
+4. Neufeld A, Gao LL, Popp J, Battle A, Witten D (2024). Inference after latent variable
+   estimation for single-cell RNA sequencing data. Biostatistics 25:270-287.
+   <https://doi.org/10.1093/biostatistics/kxac047>
+5. Hafemeister C, Satija R (2019). Normalization and variance stabilization of single-cell
+   RNA-seq data using regularized negative binomial regression. Genome Biology 20:296.
+   <https://doi.org/10.1186/s13059-019-1874-1>
+6. Morris TP, White IR, Crowther MJ (2019). Using simulation studies to evaluate statistical
+   methods. Statistics in Medicine 38:2074-2102. <https://doi.org/10.1002/sim.8086>
+7. Hauck WW, Donner A (1977). Wald's test as applied to hypotheses in logit analysis.
+   JASA 72:851-853. <https://doi.org/10.1080/01621459.1977.10479969>
+8. `glm.nb()` and `theta.ml()`, package MASS:
+   <https://stat.ethz.ch/R-manual/R-devel/library/MASS/html/glm.nb.html>
+
+**Videos** (background on the topic)
+
+9. Daniela Witten (co-author of [1]), *Single-cell RNA-sequencing data analysis without
+   double-dipping*, McGill, 2023: <https://www.youtube.com/watch?v=s4SCrsGvt-0>
+10. Daniela Witten, *Double dipping: problems and solutions, with application to single-cell
+    RNA-sequencing data*, University of Washington, 2022: <https://www.youtube.com/watch?v=F8f5ZghRVyo>
+11. StatQuest (Josh Starmer), *Quantile-Quantile Plots (QQ plots), Clearly Explained*:
+    <https://www.youtube.com/watch?v=okjYjClSjOg>
+
+**Course material**: lecture 9 (GLM, Wald and likelihood ratio tests), lecture 16 and Lab 6
+(k-means, silhouette, ARI), lecture 17 (double dipping and count splitting).
