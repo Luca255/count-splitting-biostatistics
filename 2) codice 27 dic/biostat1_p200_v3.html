@@ -835,21 +835,44 @@ for (r in c(&quot;silhouette&quot;, &quot;cs_mse&quot;)) {
 </div>
 <div id="correlation-between-the-folds" class="section level2">
 <h2>Correlation between the folds</h2>
-<p>Mean correlation between the two folds on the null genes, and
-theoretical value for <span class="math inline">\(\epsilon =
-0.5\)</span>: <span class="math inline">\(\tau/(2+\tau)\)</span> for PCS
-(Theorem 3), 0 for NBCS with the true <span class="math inline">\(b_j\)</span> (Theorem 2).</p>
-<pre class="r"><code>cor_table &lt;- aggregate(cor_null ~ tau + method,
-                       data = split_only[split_only$K_rule == &quot;oracle&quot;, ], FUN = mean)
-cor_table$theory &lt;- ifelse(cor_table$method == &quot;PCS&quot;, cor_table$tau / (2 + cor_table$tau),
-                           ifelse(cor_table$method == &quot;NBCS-known&quot;, 0, NA))
-knitr::kable(cor_table, digits = 3)</code></pre>
+<p>Count splitting needs two independent folds. Here we look at the
+correlation between the two folds on the null genes: for every value of
+<span class="math inline">\(\tau\)</span> and every method we test <span class="math inline">\(H_0\)</span>: the mean correlation is 0, with a
+one-sample <code>t.test()</code> (as in lecture 17) on the values of the
+single datasets (each dataset gives one value). The level is <span class="math inline">\(\alpha = 0.05\)</span>: we reject <span class="math inline">\(H_0\)</span> if the p-value is <span class="math inline">\(\le 0.05\)</span>.</p>
+<ul>
+<li><code>cor_null</code>: mean correlation observed in the
+simulation;</li>
+<li><code>p_value</code>: p-value of the test of <span class="math inline">\(H_0\)</span>;</li>
+<li><code>H_0 accepted</code>: <code>yes</code> if the p-value is above
+0.05. It means that the data do not show a correlation, not that the
+folds are proved to be independent;</li>
+<li><code>theory</code>: correlation expected from the theorems of the
+article for <span class="math inline">\(\epsilon = 0.5\)</span>: <span class="math inline">\(\tau/(2+\tau)\)</span> for PCS (Theorem 3) and 0
+for NBCS with the true <span class="math inline">\(b_j\)</span> (Theorem
+2). It is <code>NA</code> for NBCS-est, where it depends on the
+estimated <span class="math inline">\(b_j\)</span> (Theorem 4), which we
+did not save.</li>
+</ul>
+<pre class="r"><code>cor_data  &lt;- split_only[split_only$K_rule == &quot;oracle&quot;, ]     # one row for each dataset
+cor_table &lt;- aggregate(cor_null ~ tau + method, data = cor_data, FUN = mean)
+p_value   &lt;- aggregate(cor_null ~ tau + method, data = cor_data,
+                       FUN = function(x) t.test(x, mu = 0)$p.value)$cor_null
+
+cor_table$p_value  &lt;- format.pval(p_value, digits = 3, eps = 0.001)
+cor_table$accepted &lt;- ifelse(p_value &gt; alpha, &quot;yes&quot;, &quot;no&quot;)
+cor_table$theory   &lt;- ifelse(cor_table$method == &quot;PCS&quot;, cor_table$tau / (2 + cor_table$tau),
+                             ifelse(cor_table$method == &quot;NBCS-known&quot;, 0, NA))
+knitr::kable(cor_table, digits = 3,
+             col.names = c(&quot;tau&quot;, &quot;method&quot;, &quot;cor_null&quot;, &quot;p_value&quot;, &quot;H_0 accepted&quot;, &quot;theory&quot;))</code></pre>
 <table>
 <thead>
 <tr class="header">
 <th align="right">tau</th>
 <th align="left">method</th>
 <th align="right">cor_null</th>
+<th align="left">p_value</th>
+<th align="left">H_0 accepted</th>
 <th align="right">theory</th>
 </tr>
 </thead>
@@ -858,54 +881,72 @@ knitr::kable(cor_table, digits = 3)</code></pre>
 <td align="right">0</td>
 <td align="left">PCS</td>
 <td align="right">0.000</td>
+<td align="left">0.698</td>
+<td align="left">yes</td>
 <td align="right">0.000</td>
 </tr>
 <tr class="even">
 <td align="right">1</td>
 <td align="left">PCS</td>
 <td align="right">0.332</td>
+<td align="left">&lt;0.001</td>
+<td align="left">no</td>
 <td align="right">0.333</td>
 </tr>
 <tr class="odd">
 <td align="right">5</td>
 <td align="left">PCS</td>
 <td align="right">0.708</td>
+<td align="left">&lt;0.001</td>
+<td align="left">no</td>
 <td align="right">0.714</td>
 </tr>
 <tr class="even">
 <td align="right">0</td>
 <td align="left">NBCS-known</td>
 <td align="right">0.000</td>
+<td align="left">0.946</td>
+<td align="left">yes</td>
 <td align="right">0.000</td>
 </tr>
 <tr class="odd">
 <td align="right">1</td>
 <td align="left">NBCS-known</td>
 <td align="right">0.000</td>
+<td align="left">0.886</td>
+<td align="left">yes</td>
 <td align="right">0.000</td>
 </tr>
 <tr class="even">
 <td align="right">5</td>
 <td align="left">NBCS-known</td>
 <td align="right">0.000</td>
+<td align="left">0.444</td>
+<td align="left">yes</td>
 <td align="right">0.000</td>
 </tr>
 <tr class="odd">
 <td align="right">0</td>
 <td align="left">NBCS-est</td>
 <td align="right">-0.051</td>
+<td align="left">&lt;0.001</td>
+<td align="left">no</td>
 <td align="right">NA</td>
 </tr>
 <tr class="even">
 <td align="right">1</td>
 <td align="left">NBCS-est</td>
 <td align="right">-0.017</td>
+<td align="left">&lt;0.001</td>
+<td align="left">no</td>
 <td align="right">NA</td>
 </tr>
 <tr class="odd">
 <td align="right">5</td>
 <td align="left">NBCS-est</td>
 <td align="right">-0.002</td>
+<td align="left">&lt;0.001</td>
+<td align="left">no</td>
 <td align="right">NA</td>
 </tr>
 </tbody>

@@ -3,9 +3,9 @@ title: 'Count splitting: clustering and Type 1 error in one simulation study'
 author: "Andrea Cocco, Luca Fabris, Marco Bigon"
 date: "`r Sys.Date()`"
 output:
-  word_document:
-    toc: true
   html_document:
+    toc: true
+  word_document:
     toc: true
   pdf_document:
     toc: true
@@ -433,15 +433,32 @@ for (r in c("silhouette", "cs_mse")) {
 
 ## Correlation between the folds
 
-Mean correlation between the two folds on the null genes, and theoretical value for
-$\epsilon = 0.5$: $\tau/(2+\tau)$ for PCS (Theorem 3), 0 for NBCS with the true $b_j$ (Theorem 2).
+Count splitting needs two independent folds. Here we look at the correlation between the two
+folds on the null genes: for every value of $\tau$ and every method we test
+$H_0$: the mean correlation is 0, with a one-sample `t.test()` (as in lecture 17) on the values
+of the single datasets (each dataset gives one value). The level is $\alpha = 0.05$: we reject
+$H_0$ if the p-value is $\le 0.05$.
+
+- `cor_null`: mean correlation observed in the simulation;
+- `p_value`: p-value of the test of $H_0$;
+- `H_0 accepted`: `yes` if the p-value is above 0.05. It means that the data do not show a
+  correlation, not that the folds are proved to be independent;
+- `theory`: correlation expected from the theorems of the article for $\epsilon = 0.5$:
+  $\tau/(2+\tau)$ for PCS (Theorem 3) and 0 for NBCS with the true $b_j$ (Theorem 2). It is `NA`
+  for NBCS-est, where it depends on the estimated $b_j$ (Theorem 4), which we did not save.
 
 ```{r correlation}
-cor_table <- aggregate(cor_null ~ tau + method,
-                       data = split_only[split_only$K_rule == "oracle", ], FUN = mean)
-cor_table$theory <- ifelse(cor_table$method == "PCS", cor_table$tau / (2 + cor_table$tau),
-                           ifelse(cor_table$method == "NBCS-known", 0, NA))
-knitr::kable(cor_table, digits = 3)
+cor_data  <- split_only[split_only$K_rule == "oracle", ]     # one row for each dataset
+cor_table <- aggregate(cor_null ~ tau + method, data = cor_data, FUN = mean)
+p_value   <- aggregate(cor_null ~ tau + method, data = cor_data,
+                       FUN = function(x) t.test(x, mu = 0)$p.value)$cor_null
+
+cor_table$p_value  <- format.pval(p_value, digits = 3, eps = 0.001)
+cor_table$accepted <- ifelse(p_value > alpha, "yes", "no")
+cor_table$theory   <- ifelse(cor_table$method == "PCS", cor_table$tau / (2 + cor_table$tau),
+                             ifelse(cor_table$method == "NBCS-known", 0, NA))
+knitr::kable(cor_table, digits = 3,
+             col.names = c("tau", "method", "cor_null", "p_value", "H_0 accepted", "theory"))
 ```
 
 # Part 2: Type 1 error of the tests
