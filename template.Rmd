@@ -1,0 +1,54 @@
+---
+title: "Untitled"
+author: "Luca Fabris"
+header-includes:
+  - \usepackage{graphicx}
+  - \usepackage{setspace}
+  - \usepackage{float}
+  - \usepackage{bm}
+  - \floatplacement{figure}{htbp}
+  - \usepackage{fancyvrb}
+  - \fvset{fontsize=\small}
+  - \usepackage{etoolbox}
+  - \AtBeginEnvironment{verbatim}{\small}
+  - \usepackage{titling}
+  - \setlength{\droptitle}{-5em}
+  - \usepackage{etoolbox}
+  - \posttitle{\par\end{center}\vspace{-1em}}
+  - \apptocmd{\maketitle}{\vspace{-6em}}{}{}
+  - \usepackage{caption}
+  - \setlength{\abovecaptionskip}{10pt}
+  - \setlength{\belowcaptionskip}{0pt}
+  - \setlength{\textfloatsep}{10pt}
+output:
+  bookdown::pdf_document2:
+    keep_tex: yes
+    toc: false
+    fig_caption: true
+fontsize: 10pt
+documentclass: article
+geometry: a4paper, margin=1.5cm
+lang: it
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  warning = FALSE,
+  message = FALSE,
+  echo = F,    # nascondiamo codice
+  results = "hide",
+  fig_caption = TRUE
+)
+```
+
+
+## R Markdown
+
+La Figura \@ref(fig:grafico) è un'immagine di prova con didascalia di prova "Didascalia dell'immagine di prova" impostata nel blocco di codice. Per fare riferimento alla figura senza scrivere a parole "Figura 1" ho scritto Figura `\@ref(fig:grafico)`, dopo aver chiamato il blocco di codice "grafico"; in questo modo viene fuori automaticamente 1 cliccabile al posto del comando. 
+
+```{r grafico, fig.cap="Didascalia dell'immagine di prova", fig.height=3}
+library(MASS)
+data(leuk)
+plot(leuk$time ~ leuk$wbc)
+```
+

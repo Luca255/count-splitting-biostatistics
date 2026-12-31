@@ -859,7 +859,9 @@ norm_fold <- function(X) {
 
 
 ```{r}
-N = 10    # ripetizioni per ciascun metodo
+# ari_tib = readRDS("ari_tib.RDS")
+
+N = 50    # ripetizioni per ciascun metodo
 verbose = T    # messaggi durante l'esecuzione
 seed = 1
 
@@ -988,14 +990,14 @@ p_box <- ggplot(ari_long, aes(x = Metodo, y = ARI, fill = Metodo)) +
 # ==============================================================================
 # 3. Assemblaggio in un'unica Figura Composita (Griglia 2x2)
 # ==============================================================================
-figura_unica <- (p_km + p_hc) / (p_louv + p_box) + 
-  plot_annotation(
-    title = "Valutazione della Riproducibilità del Clustering via Negative Binomial Count Splitting",
-    theme = theme(plot.title = element_text(size = 13, face = "bold", hjust = 0.5))
-  )
+# figura_unica <- (p_km + p_hc) / (p_louv + p_box) + 
+#   plot_annotation(
+#     title = "Valutazione della Riproducibilità del Clustering via Negative Binomial Count Splitting",
+#     theme = theme(plot.title = element_text(size = 13, face = "bold", hjust = 0.5))
+#   )
 
 # Mostra la figura a schermo
-print(figura_unica)
+(p_km + p_hc) / (p_louv + p_box)
 ```
 
 
@@ -1016,10 +1018,10 @@ XC = partition[[3]]
 # Normalizzazione separata dei due fold di conteggi
 ris_normA = norm_fold(XA)
 ris_normB = norm_fold(XB)
-ris_normC = norm_fold(XB)
+ris_normC = norm_fold(XC)
 XA_norm = ris_normA$logc
 XB_norm = ris_normB$logc
-XC_norm = ris_normB$logc
+XC_norm = ris_normC$logc
 XA_unlogged = ris_normA$u
 XB_unlogged = ris_normB$u
 XC_unlogged = ris_normC$u
@@ -1033,7 +1035,7 @@ res_foldA_louvain = select_res_louvain(XA_pca, XA_unlogged, XB_unlogged,
                                         res_range = seq(0.1, 1.5, by = 0.1))
 best_res = res_foldA_louvain$best_res
 
-g1 <- buildSNNGraph(t(X1_pca), k = 10)
+g1 <- buildSNNGraph(t(XA_pca), k = 10)
 # cl1 <- as.integer(membership(cluster_louvain(g1, resolution = best_res)))
 # best_k1_louv <- length(unique(cl1))
 
@@ -1055,6 +1057,14 @@ g1 <- buildSNNGraph(t(X1_pca), k = 10)
 # 2. Clustering di Louvain su Fold 1 con la risoluzione selezionata
 cl1 <- as.integer(membership(cluster_louvain(g1, resolution = best_res)))
 
+
+# # Alternativa: clustering ottimizzato combinando Fold A + Fold B (50% dati)
+# ris_normAB <- norm_fold(XA + XB)
+# XAB_pca    <- prcomp_irlba(ris_normAB$logc, n = 50)$x
+# g_AB       <- buildSNNGraph(t(XAB_pca), k = 10)
+# cl1        <- as.integer(membership(cluster_louvain(g_AB, resolution = best_res)))
+
+
 # 3. TEST DIFFERENZIALE SUL FOLD 2 (Post-Selection Inference)
 markers <- findMarkers(t(XC_norm), groups = cl1)         # Test DE su Fold 2 usando i cluster di Fold 1
 
@@ -1066,10 +1076,10 @@ print(top_genes)
 
 ```{r}
 # 1. Percentuale TOTALE di geni DE unici sull'intero genoma testato
-100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(X2_norm)
+100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(XC_norm)
 
 # 2. Percentuale di geni DE per CIASCUN cluster
-100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(X2_norm)
+100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(XC_norm)
 ```
 
 ```{r}
@@ -1086,57 +1096,11 @@ print(top_genes)
 
 ```{r}
 # 1. Percentuale TOTALE di geni DE unici sull'intero genoma testato
-100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(X2_norm)
+100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(XC_norm)
 
 # 2. Percentuale di geni DE per CIASCUN cluster
-100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(X2_norm)
+100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(XC_norm)
 ```
-
-## Analisi Biologica dei Geni Marker e Annotazione dei Cluster
-
-A seguito del test di espressione differenziale condotto sul **Fold 2** condizionatamente ai cluster identificati sul **Fold 1** (*Post-Selection Inference*), è stata effettuata la conversione degli Ensembl ID nei rispettivi **Gene Symbol** ufficiali per identificare le popolazioni cellulari presenti nel dataset.
-
----
-
-### 1. Mappatura dei Geni Chiave e Firme Molecolari
-
-La tabella sottostante riassume i principali geni identificati con valore di **FDR < 0.05**, organizzati per appartenenza funzionale e tipo cellulare di riferimento:
-
-| Ensembl ID | Gene Symbol | Descrizione / Ruolo Biologico | Tipo Cellulare Marcato |
-| :--- | :--- | :--- | :--- |
-| **ENSG00000156738** | `MS4A1` (CD20) | Marcatore di superficie delle cellule B mature | Linfociti B |
-| **ENSG00000105369** | `CD79A` | Componente della catena di trasduzione del recettore (BCR) | Linfociti B |
-| **ENSG00000090382** | `LYZ` | Lisozyma, enzima secreto dalle cellule mieloidi | Monociti / Macrofagi |
-| **ENSG00000196154** | `S100A9` | Calgranulina B, pro-infiammatoria / Allarmina | Monociti Classici |
-| **ENSG00000163221** | `S100A12` | Calgranulina C, legante il calcio ed esprimente risposta immune | Monociti / Granulociti |
-| **ENSG00000087086** | `FTL` | Catena leggera della Ferritina (metabolismo del ferro) | Monociti / Mieloidi |
-| **ENSG00000121552** | `LST1` | Proteina di risposta infiammatoria di membrana | Monociti |
-| **ENSG00000204287** | `HLA-DRA` | Complesso Maggiore di Istocompatibilità (MHC classe II, catena alpha) | Cellule Presentanti l'Antigene (APC) |
-| **ENSG00000257764** | `HLA-DRB1` | Complesso Maggiore di Istocompatibilità (MHC classe II, catena beta) | Cellule Presentanti l'Antigene (APC) |
-| **ENSG00000019582** | `CD74` | Catena invariante del complesso MHC di classe II | APC / B-cells |
-| **ENSG00000105374** | `NKG7` | Proteina citotossica dei granuli secretori NK | Cellule NK / T Citotossici |
-| **ENSG00000145649** | `GZMA` | Granzyme A, proteasi per l'induzione dell'apoptosi | Cellule NK / T Citotossici |
-| **ENSG00000271503** | `CCL5` | Chemochina RANTES, attrattore cellulare immunitario | Linfociti T Effettori / NK |
-| **ENSG00000008517** | `IL32` | Interleuchina 32, citochina pro-infiammatoria | Linfociti T Effettori |
-
----
-
-### 2. Annotazione e Caratterizzazione dei Cluster
-
-Dall'analisi congiunta dei marker emersi per ciascun gruppo, è stata assegnata l'identità biologica a ciascun cluster identificato dall'algoritmo di Louvain:
-
-* **Cluster 1 — Linfociti B**: Caratterizzato dalla co-espressione esclusiva di `MS4A1` (CD20), `CD79A`, `HLA-DRA` e `CD74`.
-* **Cluster 2 & 8 — Monociti Classici**: Fortemente arricchiti per geni pro-infiammatori e di risposta mieloide come `LYZ`, `S100A12`, `S100A9`, `FTL` e `LST1`.
-* **Cluster 9 — Cellule Natural Killer (NK) / Linfociti T Citotossici**: Definito dalla presenza dei fattori di lisi cellulare `GZMA`, `NKG7` e la chemochina `CCL5`.
-* **Cluster 4 & 5 — Linfociti T Effettori / Memoria**: Caratterizzati da marker di attivazione T-cellulare tra cui `CCL5`, `IL32`, `NKG7` e `CD74`.
-
----
-
-### 3. Validazione Metodologica della Post-Selection Inference
-
-> **Nota Metodologica:** L'emergere distinto e statisticamente significativo (**FDR < 0.05**) dei marker biologici canonici sopra descritti conferma l'efficacia del **Negative Binomial Count Splitting**. 
-> 
-> Poiché i test di espressione differenziale sono stati eseguiti sui conteggi del **Fold 2**, completamente **indipendenti** dal clustering effettuato sul **Fold 1**, l'analisi garantisce il pieno controllo del tasso di falsi positivi (*Type I Error Rate*), evitando le distorsioni legate al fenomeno del *double-dipping*.
 
 # 5.1 grafici
 
@@ -1185,13 +1149,13 @@ p2 <- ggplot(df_plot, aes(tSNE1, tSNE2, color = DE_score)) +
 df_de <- as.data.frame(markers[[1]])
 df_de$Significativo <- df_de$FDR < 0.05
 
-p3 <- ggplot(df_de, aes(x = summary.logFC, y = -log10(p.value), color = Significativo)) +
-  geom_point(alpha = 0.6, size = 1) +
-  scale_color_manual(values = c("grey60", "red3")) +
-  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "blue") +
-  labs(title = "Volcano Plot (Cluster 1 - Fold 2)", x = "Log2 Fold Change", y = "-log10(p-value)") + 
-  theme_minimal() +
-  guides(color = guide_legend(override.aes = list(size = 3)))
+# p3 <- ggplot(df_de, aes(x = summary.logFC, y = -log10(p.value), color = Significativo)) +
+#   geom_point(alpha = 0.6, size = 1) +
+#   scale_color_manual(values = c("grey60", "red3")) +
+#   geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "blue") +
+#   labs(title = "Volcano Plot (Cluster 1 - Fold 2)", x = "Log2 Fold Change", y = "-log10(p-value)") + 
+#   theme_minimal() +
+#   guides(color = guide_legend(override.aes = list(size = 3)))
 
 n_de   <- sapply(markers, function(df) sum(df$FDR < 0.05, na.rm = TRUE))
 df_bar <- data.frame(Cluster = factor(names(n_de)), Geni_DE = n_de)
@@ -1204,5 +1168,67 @@ p4 <- ggplot(df_bar, aes(Cluster, Geni_DE, fill = Cluster)) +
 # ------------------------------------------------------------------------------
 # 3. FIGURA UNICA COMPOSITA (2x2)
 # ------------------------------------------------------------------------------
-(p1 + p2) / (p3 + p4)
+(p1 + p2) / p4
+```
+
+```{r}
+# 1. Estrae i primi geni validi presenti nelle colonne di XC_norm
+genes <- intersect(na.omit(unique(unname(sapply(top_genes, `[`, 1)))), colnames(XC_norm))[1:3]
+
+# 2. Genera i Feature Plot e disponili in griglia 2x2
+plots <- lapply(genes, function(g) {
+  ggplot(cbind(df_plot, Expr = XC_norm[, g]), aes(tSNE1, tSNE2, color = Expr)) +
+    geom_point(size = 0.5) + scale_color_viridis_c() + ggtitle(g) + theme_minimal()
+})
+(plots[[1]] | plots[[2]]) + (plots[[3]])
+```
+
+
+```{r}
+# Matrice in formato lungo + plot in 4 righe
+genes <- unique(unlist(top_genes))
+df <- aggregate(as.matrix(XC_norm[, genes]), list(Cluster = cl1), mean)
+df_long <- reshape(df, direction = "long", varying = genes, v.names = "Expr", timevar = "Gene", times = genes)
+
+ggplot(df_long, aes(x = factor(Cluster), y = Gene, color = Expr, size = Expr)) +
+  geom_point() + scale_color_viridis_c() + theme_minimal()
+```
+
+```{r}
+mm <- unique(unlist(lapply(markers, function(x) rownames(x)[1:10])))
+
+# 2. Creazione dell'oggetto SingleCellExperiment al volo
+sce <- SingleCellExperiment(
+  assays  = list(logcounts = t(XC_norm)),      # Geni x Cellule
+  colData = data.frame(Louvain = factor(cl1)) # Etichette di cluster
+)
+
+# 3. Heatmap raggruppata per cluster e centrata per riga (gene)
+plotGroupedHeatmap(sce, features = mm, group = "Louvain", center = TRUE)
+```
+
+```{r fig.height=3}
+# Selezioniamo i primi marker di ciascun cluster
+# 1. Estrazione dei primi marker senza nomi e senza duplicati
+selected_markers <- unique(unname(sapply(top_genes, function(x) x[1])))
+
+# 2. Creazione del dataframe e trasformazione in formato lungo
+df_violin <- data.frame(
+  Cluster = factor(cl1),
+  as.matrix(XC_norm[, selected_markers, drop = FALSE]),
+  check.names = FALSE
+) %>%
+  pivot_longer(
+    cols = all_of(selected_markers), 
+    names_to = "Gene", 
+    values_to = "Expression"
+  )
+
+# 3. Grafico Violin Plot
+ggplot(df_violin, aes(x = Cluster, y = Expression, fill = Cluster)) +
+  geom_violin(scale = "width", alpha = 0.7, draw_quantiles = 0.5) +
+  facet_wrap(~ Gene, scales = "free_y") +
+  labs(title = "Distribuzione dell'Espressione dei Marker Principali", y = "Log-Expression") +
+  theme_minimal() +
+  theme(legend.position = "none")
 ```
