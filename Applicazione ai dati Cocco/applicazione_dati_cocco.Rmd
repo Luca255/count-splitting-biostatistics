@@ -1,0 +1,1395 @@
+---
+title: "Applicazione ai dati reali"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    number_sections: true
+---
+
+```{r risultati_RData}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 6,
+  fig.align = "center"
+)
+
+# >>> RDATA: cartella in cui finiscono tutti i file .RData
+dir_out <- "risultati_RData"
+dir.create(dir_out, showWarnings = FALSE)
+# <<< RDATA
+```
+
+
+# 1. Caricamento dati e pacchetti
+
+```{r upload packages}
+library(tidyverse)
+
+# Caricamento del pacchetto per il dataset PBMC 8k
+library(TENxPBMCData)
+library(SingleCellExperiment)
+
+# Pacchetti Bioconductor per QC, normalizzazione e visualizzazione
+library(scuttle)
+library(scater)
+library(scran)
+
+# Annotazione del genoma umano Ensembl per la mappatura mitocondriale
+library(EnsDb.Hsapiens.v86)
+library(knitr)
+
+library(mclust)       # Per il calcolo dell'Adjusted Rand Index (ARI)
+library(pheatmap)     # Per la rappresentazione grafica della matrice a doppia entrata
+
+library(parallel)    # parallelizzazione del codice
+library(igraph)      # creazione grafi per il clustering di Louvain
+library(sctransform)   # stima dei parametri di sovradispersione
+library(countsplit)    # count splitting
+
+library(irlba)    # calcolo della PCA
+library(Rtsne)     # calcolo tsne
+library(gridExtra)   # griglie di grafici
+
+library(scran)    # marker genes
+```
+
+```{r upload data}
+# Caricamento del dataset grezzo
+sce <- TENxPBMCData(dataset = "pbmc8k")
+sce
+```
+
+# 2 Preprocessing e analisi preliminari
+
+## 2.1 Identificazione dei Geni Mitocondriali e Metriche di QC
+
+```{r map cromosymes}
+# Mappatura dei cromosomi per ciascun gene umano Ensembl ID
+chr.loc <- mapIds(EnsDb.Hsapiens.v86, 
+                  keys = rownames(sce), 
+                  keytype = "GENEID", 
+                  column = "SEQNAME")
+
+# Indici dei geni mitocondriali (Cromosoma MT)
+is.mito <- which(chr.loc == "MT")
+rm(chr.loc)
+# # Fallback di sicurezza basato sul simbolo del gene se i simboli sono memorizzati in rowData
+# if (length(is.mito) == 0 && "Symbol" %in% colnames(rowData(sce))) {
+#   is.mito <- grep("^MT-", rowData(sce)$Symbol, ignore.case = TRUE)
+# }
+
+# Calcolo delle metriche di qualità fondamentali per ciascuna cellula
+df_qc <- perCellQCMetrics(sce, subsets = list(Mito = is.mito))
+rm(is.mito)
+# Integrazione delle metriche nel colData dell'oggetto SingleCellExperiment
+colData(sce) <- cbind(colData(sce), df_qc)
+
+# Tabella
+qc_summary <- data.frame(
+  Metrica = c("Library Size (Conteggi Totali)", "Geni Rilevati (Features)", "Percentuale Mitocondriale (%)"),
+  Mediana = c(median(sce$sum), median(sce$detected), median(sce$subsets_Mito_percent)),
+  Media = c(mean(sce$sum), mean(sce$detected), mean(sce$subsets_Mito_percent)),
+  Minimo = c(min(sce$sum), min(sce$detected), min(sce$subsets_Mito_percent)),
+  Massimo = c(max(sce$sum), max(sce$detected), max(sce$subsets_Mito_percent))
+)
+
+kable(qc_summary, digits = 2, caption = "Tabella 1: Distribuzione delle metriche QC sulle cellule grezze.")
+# >>> RDATA
+tabella1_qc <- qc_summary      # copia della Tabella 1 prima del rm()
+# <<< RDATA
+rm(qc_summary)
+```
+
+## 2.2 Filtraggio degli outliers
+
+```{r outlier filtrage}
+# Definizione automatica delle soglie adattive su scala logaritmica/standard
+qc_reasons <- perCellQCFilters(df_qc, sub.fields = "subsets_Mito_percent")
+rm(df_qc)
+sce$discard <- qc_reasons$discard
+
+# Tabella del numero di cellule scartate per ciascun motivo
+discard_table <- data.frame(
+  Criterio_Esclusione = c("Basso Library Size", "Bassi Geni Rilevati", "Alta % Mitocondriale", "TOTALE CELLULE SCARTATE"),
+  Numero_Cellule = c(
+    sum(qc_reasons$low_lib_size),
+    sum(qc_reasons$low_n_features),
+    sum(qc_reasons$high_subsets_Mito_percent),
+    sum(qc_reasons$discard)
+  ),
+  Percentuale = c(
+    mean(qc_reasons$low_lib_size) * 100,
+    mean(qc_reasons$low_n_features) * 100,
+    mean(qc_reasons$high_subsets_Mito_percent) * 100,
+    mean(qc_reasons$discard) * 100
+  )
+)
+# >>> RDATA
+motivi_scarto <- as.data.frame(qc_reasons)   # motivo di scarto cellula per cellula, prima del rm()
+# <<< RDATA
+rm(qc_reasons)
+kable(discard_table, digits = 2, caption = "Tabella 2: Dettaglio del filtraggio delle cellule di bassa qualità.")
+```
+
+```{r plotColData}
+plotColData(sce, x = "sum", y = "subsets_Mito_percent", colour_by = "discard") +
+  scale_x_log10() +
+  labs(x = "Conteggi Totali per Cellula (scala log10)", 
+       y = "Percentuale RNA Mitocondriale (%)",
+       title = "Analisi Bivariata QC: Library Size vs % Mitocondriale")
+# >>> RDATA
+p_qc <- ggplot2::last_plot()
+# <<< RDATA
+```
+
+```{r cell filtrage}
+# Filtraggio delle cellule
+sce_clean <- sce[, !sce$discard]
+sce_clean
+```
+
+```{r save qc}
+# >>> RDATA: controllo di qualità (sezioni 2.1 e 2.2)
+colData_qc     <- as.data.frame(colData(sce))   # metriche QC e flag "discard" di tutte le cellule
+dim_sce_grezzo <- dim(sce)
+dim_sce_pulito <- dim(sce_clean)
+
+save(tabella1_qc, discard_table, motivi_scarto, colData_qc,
+     dim_sce_grezzo, dim_sce_pulito, p_qc,
+     file = file.path(dir_out, "01_qc.RData"))
+# <<< RDATA
+```
+
+## 2.3 Normalizzazione
+
+Meglio non fare la normalizzazione su tutta la matrice X, perché il count splitting va fatto solo per conteggi grezzi.
+
+```{r deconvolution}
+# # Normalizzazione per Deconvoluzione (scran)
+# set.seed(100) # Per riproducibilità del clustering preliminare
+# pre_clusters <- quickCluster(sce_clean)
+# 
+# # Calcolo dei fattori di scala deconvoluti
+# deconv_sf <- calculateSumFactors(sce_clean, cluster = pre_clusters)
+# 
+# # Assegnazione dei size factor deconvoluti all'oggetto e calcolo delle logcounts
+# sizeFactors(sce_clean) <- deconv_sf
+# sce_clean <- logNormCounts(sce_clean)
+```
+
+## 2.4 Verifica tramite PCA e UMAP 
+
+Per verificare l'impatto finale del QC e della normalizzazione sulla separabilità delle popolazioni cellulari, selezioniamo i **Geni ad Alta Variabilità Biologica (HVG)** e calcoliamo le proiezioni dimensionale **PCA** e **UMAP**.
+
+```{r check with PCA and UMAP}
+# # Modellazione della varianza genica (separando varianza biologica da quella tecnica)
+# dec_var <- modelGeneVar(sce_clean)
+# 
+# # Estrazione dei primi 2000 geni con la maggior varianza biologica
+# top_hvgs <- getTopHVGs(dec_var, n = 2000)
+# 
+# # # FILTRO: Geni espressi in almeno 10 cellule
+# # min_cells <- 10
+# # keep_genes <- rowSums(counts_mat > 0) >= min_cells
+# 
+# # Calcolo della PCA sui geni HVG selezionati
+# set.seed(100)
+# sce_clean <- runPCA(sce_clean, subset_row = top_hvgs)
+# 
+# # Calcolo della mappa UMAP dai primi 15 componenti principali
+# sce_clean <- runUMAP(sce_clean, dimred = "PCA", ncomponents = 2)
+# 
+# gridExtra::grid.arrange(
+#   plotPCA(sce_clean, colour_by = "sum") + ggtitle("PCA: Colorata per Library Size"),
+#   plotUMAP(sce_clean, colour_by = "subsets_Mito_percent") + ggtitle("UMAP: Colorata per % Mitocondriale"),
+#   ncol = 2
+# )
+```
+
+# 3 Alcuni metodi di clustering
+
+Estraggo la matrice dei conteggi e tengo solo i geni che hanno un'espressione diversa da 0 in almeno 10 cellule
+
+```{r relevant genes}
+# Matrice dei conteggi cellule x geni
+X <- t(as.matrix(counts(sce_clean)))
+dim(X)   # 8118 cellule x 33694 geni
+rownames(X) = paste0("cell", 1:nrow(X))
+
+# Tengo solo i 2000 geni di prima più rilevanti
+sce_clean = logNormCounts(sce_clean)
+dec_var = modelGeneVar(sce_clean)
+top_hvgs = getTopHVGs(dec_var, n = 2000)
+X = X[,top_hvgs]
+dim(X)
+```
+
+Stimo i parametri di sovradispersione per ogni gene e poi sdoppio la matrice
+
+```{r two partitions}
+# Stima dei parametri del modello Binomiale Negativo tramite sctransform
+vst_out = vst(t(X), return_gene_attr = TRUE, verbosity = FALSE)
+
+# Estrazione del parametro di sovradispersione (b_j / theta) per ogni gene
+theta_est <- vst_out$model_pars_fit[, "theta"]
+
+# Inizializzazione di b_vector per TUTTI i geni di X con valore Inf (Poisson)
+b_vector <- rep(Inf, ncol(X))
+names(b_vector) <- colnames(X)
+
+# Mappatura dei valori di theta stimati sui rispettivi geni
+b_vector[names(theta_est)] <- theta_est
+sum(is.infinite(b_vector))
+# quindi non servirebbe il discorso dell'infinito...
+
+# Visualizzazione dei primi valori stimati
+head(b_vector, 10)
+
+# Sdoppiamento della matrice tramite count splitting NB
+set.seed(1)
+partition = countsplit(X, folds=2, overdisps=b_vector)
+
+X1 = partition[[1]]
+X2 = partition[[2]]
+
+```
+
+```{r fold normalizations}
+# Normalizzazione: restituisce conteggi non-logaritmizzati (u) e logcounts (logc)
+norm_fold <- function(X) {
+  sce <- logNormCounts(SingleCellExperiment(list(counts = t(X))))
+  list(u = t(counts(sce) %*% Matrix::Diagonal(x = 1/sizeFactors(sce))), logc = t(logcounts(sce)))
+}
+
+# Normalizzazione separata dei due fold di conteggi
+ris_norm1 = norm_fold(X1)
+ris_norm2 = norm_fold(X2)
+X1_norm = ris_norm1$logc
+X2_norm = ris_norm2$logc
+X1_unlogged = ris_norm1$u
+X2_unlogged = ris_norm2$u
+
+# Calcolo le prime 50 componenti principali
+pca1_out <- prcomp_irlba(X1_norm, n = 50)
+pca2_out <- prcomp_irlba(X2_norm, n = 50)
+X1_pca <- pca1_out$x
+X2_pca <- pca2_out$x
+
+sum(pca1_out$sdev^2/pca1_out$totalvar)
+sum(pca2_out$sdev^2/pca2_out$totalvar)
+
+gc()
+```
+
+```{r save preprocessing}
+# >>> RDATA: dati di partenza, sovradispersione, primo sdoppiamento e PCA
+gene_info        <- as.data.frame(rowData(sce_clean))   # Ensembl ID e Gene Symbol
+colData_clean    <- as.data.frame(colData(sce_clean))
+vst_model_pars   <- vst_out$model_pars_fit
+vst_gene_attr    <- vst_out$gene_attr
+n_theta_infiniti <- sum(is.infinite(b_vector))
+var_spiegata     <- c(fold1 = sum(pca1_out$sdev^2/pca1_out$totalvar),
+                      fold2 = sum(pca2_out$sdev^2/pca2_out$totalvar))
+
+# X1, X2 e le loro PCA vanno salvati qui: il ciclo della sezione 4 li sovrascrive
+save(X, top_hvgs, dec_var, gene_info, colData_clean,
+     theta_est, b_vector, n_theta_infiniti, vst_model_pars, vst_gene_attr,
+     X1, X2, pca1_out, pca2_out, X1_pca, X2_pca, var_spiegata,
+     file = file.path(dir_out, "02_preprocessing_split.RData"))
+# <<< RDATA
+```
+
+## 3.1 k-means
+
+Per ogni $K$:
+  1. Clustering delle cellule sul Fold 1: Esegue il $k$-means sulle coordinate PCA del primo fold (X1_pca).
+  2. Stima dell'espressione dei cluster: Calcola l'espressione genica media di ciascun cluster sui conteggi normalizzati di Fold 1 (X1_u).
+  3. Previsione sul Test Set: Usa le medie di Fold 1 (in scala log1p) per stimare l'espressione genica delle cellule nel secondo fold (X2_u).
+  4. Calcolo dell'MSE di predizione: Valuta quanto la predizione si discosta dai dati reali di Fold 2 mediante l'errore quadratico medio (mean((log1p(X2_u) - Y_pred)^2)).
+  5. Selezione del $K$ ottimale: Identifica e restituisce il numero di cluster $K$ che minimizza l'MSE di predizione.
+
+```{r k-means}
+library(parallel)
+
+select_k_kmeans <- function(X1_pca, X1_u, X2_u, k_range = 1:30, nstart = 10, seed = 123, n_cores = detectCores() - 1) {
+  # 1. Conversione in matrici 2D dense base R per evitare problemi nei worker paralleli
+  X1_pca <- as.matrix(X1_pca)
+  X1_u   <- as.matrix(X1_u)
+  X2_u   <- as.matrix(X2_u)
+  
+  cl_proc <- makeCluster(n_cores)
+  on.exit(stopCluster(cl_proc))
+  
+  # Esportazione delle variabili e del seed base ai worker
+  clusterExport(cl_proc, varlist = c("X1_pca", "X1_u", "X2_u", "nstart", "seed"), envir = environment())
+  
+  mse_list <- parLapply(cl_proc, k_range, function(k) {
+    # Seed univoco e deterministico legato al singolo K (invariante rispetto al numero di core)
+    set.seed(seed + 1000*k)
+    
+    if (k == 1) {
+      Y_pred <- matrix(rep(log1p(colMeans(X1_u)), each = nrow(X2_u)), nrow = nrow(X2_u), ncol = ncol(X2_u))
+    } 
+    else {
+      # 1. RAGGRUPPA LE CELLULE SUL FOLD 1 (k-means su PCA)
+      cl_train <- kmeans(X1_pca, centers = k, nstart = nstart)$cluster
+      # 2. STIMA L'ESPRESSIONE DEI CLUSTER (Media dei conteggi di Fold 1)
+      mean_u   <- rowsum(X1_u, cl_train) / as.vector(table(cl_train))
+      # 3. PREDICE IL TEST SET HELD-OUT (Matrice di predizione in scala log1p)
+      Y_pred   <- log1p(mean_u)[cl_train, ]
+    }
+    # 4. CALCOLA L'MSE DI PREDIZIONE (Scostamento tra Fold 2 reale e Predizione)
+    mean((log1p(X2_u) - Y_pred)^2)
+  })
+  
+  mse_vec <- unlist(mse_list)
+  names(mse_vec) <- k_range
+  return(list(best_k = as.numeric(names(which.min(mse_vec))), mse_values = mse_vec))
+}
+
+# Selezione di K per il Fold 1 (Clustering su X1, Valutazione MSE su X2)
+k_fold1_kmeans = select_k_kmeans(X1_pca, X1_unlogged, X2_unlogged,
+                                 k_range=1:10, nstart=5)
+
+# Selezione di K per il Fold 2 (Training su X2, Valutazione MSE su X1)
+k_fold2_kmeans = select_k_kmeans(X2_pca, X2_unlogged, X1_unlogged,
+                                 k_range = 1:10, nstart=5)
+
+gc()
+```
+
+```{r best k-means}
+best_k1_km = k_fold1_kmeans$best_k
+best_k2_km = k_fold2_kmeans$best_k
+
+# Clustering k-means su ciascun fold
+set.seed(1)
+km1 = kmeans(X1_pca, centers = best_k1_km, nstart = 3)
+cl1_km = km1$cluster
+km2 = kmeans(X2_pca, centers = best_k2_km, nstart = 3)
+cl2_km = km2$cluster
+
+# Calcolo dell'ARI tra i due clustering
+ari_score_km = adjustedRandIndex(cl1_km, cl2_km)
+
+# Tabella di contingenza a doppia entrata
+mat_confusione_km <- table(
+  Fold_1 = paste0("F1_C", cl1_km),
+  Fold_2 = paste0("F2_C", cl2_km)
+)
+
+# 1. Funzione per la permutazione ottimale delle colonne (usata anche per gerarchico e Louvain).
+#    La matrice viene completata con zeri fino a renderla quadrata: così funziona
+#    anche se K1 != K2 e nessuna colonna viene persa
+permuta_colonne <- function(mat) {
+  k <- max(dim(mat))
+  quadrata <- matrix(0, k, k)
+  quadrata[seq_len(nrow(mat)), seq_len(ncol(mat))] <- mat
+  ordine <- as.integer(clue::solve_LSAP(quadrata, maximum = TRUE))
+  mat[, ordine[ordine <= ncol(mat)], drop = FALSE]
+}
+
+# 2. Permuta le colonne della matrice
+mat_confusione_perm_km <- permuta_colonne(mat_confusione_km)
+
+# Heatmap
+pheatmap(
+  mat_confusione_perm_km,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  display_numbers = TRUE,
+  number_format = "%.0f",
+  fontsize_number = 11,
+  color = colorRampPalette(c("white", "#deebf7", "#3182bd", "#08519c"))(100),
+  main = sprintf("Matrice di Confusione tra i Clustering dei due Fold\nARI = %.4f | K1 = %d, K2 = %d", 
+                 ari_score_km, best_k1_km, best_k2_km),
+  angle_col = "45"
+)
+```
+
+```{r PCA and tsne}
+# 1. PCA calcolata sull'intero dataset X (oppure usa X1_pca come sistema di riferimento)
+sce_full <- logNormCounts(SingleCellExperiment(list(counts = t(X))))
+X_pca_full <- prcomp_irlba(t(logcounts(sce_full)), n = 50)$x
+
+# 2. t-SNE UNICO per tutte le cellule (coordinate fisse)
+set.seed(42)
+tsne_full <- Rtsne(X_pca_full, pca = FALSE)$Y
+
+# 3. Dataframe unico con le stesse coordinate cartesiane per entrambi i fold
+df_tsne <- data.frame(
+  tSNE1 = tsne_full[, 1],
+  tSNE2 = tsne_full[, 2],
+  Fold1_Cluster = factor(cl1_km),
+  Fold2_Cluster = factor(cl2_km)
+)
+
+# 4. Grafici affiancati sulle STESSE coordinate t-SNE
+p1 <- ggplot(df_tsne, aes(x = tSNE1, y = tSNE2, color = Fold1_Cluster)) +
+  geom_point(size = 0.8, alpha = 0.7) +
+  theme_minimal() +
+  labs(title = sprintf("Fold 1 (K = %d)", best_k1_km)) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+p2 <- ggplot(df_tsne, aes(x = tSNE1, y = tSNE2, color = Fold2_Cluster)) +
+  geom_point(size = 0.8, alpha = 0.7) +
+  theme_minimal() +
+  labs(title = sprintf("Fold 2 (K = %d)", best_k2_km)) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+```{r save k-means}
+# >>> RDATA: k-means
+df_tsne_km      <- df_tsne   # copie con nome proprio: df_tsne, p1 e p2 vengono riusati dopo
+p_tsne_km_fold1 <- p1
+p_tsne_km_fold2 <- p2
+
+save(k_fold1_kmeans, k_fold2_kmeans, best_k1_km, best_k2_km,
+     km1, km2, cl1_km, cl2_km, ari_score_km,
+     mat_confusione_km, mat_confusione_perm_km,
+     X_pca_full, tsne_full, df_tsne_km, p_tsne_km_fold1, p_tsne_km_fold2,
+     file = file.path(dir_out, "03_kmeans.RData"))
+# <<< RDATA
+```
+
+
+
+
+<!-- ## 3.2 Gaussian mixture model DA' PROBLEMI -->
+
+
+<!-- ```{r gaussian mixture} -->
+<!-- select_k_gmm <- function(X1_pca, X1_u, X2_u, k_range = 1:30, modelNames = "VVI", seed = 123, n_cores = detectCores() - 1) { -->
+<!--   # 1. Conversione in matrici 2D dense base R per evitare problemi nei worker paralleli -->
+<!--   X1_pca <- as.matrix(X1_pca) -->
+<!--   X1_u   <- as.matrix(X1_u) -->
+<!--   X2_u   <- as.matrix(X2_u) -->
+
+<!--   cl_proc <- makeCluster(n_cores) -->
+<!--   on.exit(stopCluster(cl_proc)) -->
+
+<!--   clusterSetRNGStream(cl_proc, seed) -->
+<!--   clusterExport(cl_proc, varlist = c("X1_pca", "X1_u", "X2_u", "modelNames"), envir = environment()) -->
+<!--   clusterEvalQ(cl_proc, library(mclust)) # Carica mclust nei nodi del cluster -->
+
+<!--   mse_list <- parLapply(cl_proc, k_range, function(k) { -->
+<!--     if (k == 1) { -->
+<!--       Y_pred <- matrix(rep(log1p(colMeans(X1_u)), each = nrow(X2_u)), nrow = nrow(X2_u), ncol = ncol(X2_u)) -->
+<!--     } -->
+<!--     else { -->
+<!--       # 1. RAGGRUPPA LE CELLULE SUL FOLD 1 (GMM con Mclust su PCA) -->
+<!--       fit <- suppressMessages(Mclust(X1_pca, G = k, modelNames = modelNames, verbose = FALSE)) -->
+<!--       if (is.null(fit)) return(NA) -->
+
+<!--       cl_train <- fit$classification -->
+
+<!--       # 2. STIMA L'ESPRESSIONE DEI CLUSTER (Media dei conteggi di Fold 1) -->
+<!--       mean_u   <- rowsum(X1_u, cl_train) / as.vector(table(cl_train)) -->
+
+<!--       # 3. PREDICE IL TEST SET HELD-OUT (Matrice di predizione in scala log1p) -->
+<!--       Y_pred   <- log1p(mean_u)[cl_train, ] -->
+<!--     } -->
+<!--     # 4. CALCOLA L'MSE DI PREDIZIONE (Scostamento tra Fold 2 reale e Predizione) -->
+<!--     mean((log1p(X2_u) - Y_pred)^2) -->
+<!--   }) -->
+
+<!--   mse_vec <- unlist(mse_list) -->
+<!--   names(mse_vec) <- k_range -->
+<!--   return(list(best_k = as.numeric(names(which.min(mse_vec))), mse_values = mse_vec)) -->
+<!-- } -->
+
+<!-- k_fold1_gmm <- select_k_gmm(X1_pca, X1_unlogged, X2_unlogged, -->
+<!--                             k_range = 1:10) -->
+
+<!-- k_fold2_gmm <- select_k_gmm(X2_pca, X2_unlogged, X1_unlogged, -->
+<!--                             k_range = 1:10) -->
+<!-- ``` -->
+
+
+<!-- ```{r} -->
+<!-- best_k1_gmm = k_fold1_gmm$best_k -->
+<!-- best_k2_gmm = k_fold2_gmm$best_k -->
+
+<!-- fit1_gmm <- Mclust(X1_pca, G = best_k1_gmm, modelNames = "VVI", verbose = FALSE) -->
+<!-- cl1_gmm  <- fit1_gmm$classification -->
+
+<!-- fit2_gmm <- suppressMessages(Mclust(X2_pca, G = best_k2_gmm, modelNames = "VVI", verbose = FALSE)) -->
+<!-- cl2_gmm  <- fit2_gmm$classification -->
+
+<!-- # Calcolo dell'ARI tra i due fold sdoppiati per il GMM -->
+<!-- ari_score_gmm <- adjustedRandIndex(cl1_gmm, cl2_gmm) -->
+
+<!-- # Tabella di contingenza a doppia entrata -->
+<!-- mat_confusione <- table( -->
+<!--   Fold_1 = paste0("F1_C", cl1_gmm), -->
+<!--   Fold_2 = paste0("F2_C", cl2_gmm) -->
+<!-- ) -->
+
+<!-- # Heatmap -->
+<!-- pheatmap( -->
+<!--   mat_confusione, -->
+<!--   cluster_rows = FALSE, -->
+<!--   cluster_cols = FALSE, -->
+<!--   display_numbers = TRUE, -->
+<!--   number_format = "%.0f", -->
+<!--   fontsize_number = 11, -->
+<!--   color = colorRampPalette(c("white", "#deebf7", "#3182bd", "#08519c"))(100), -->
+<!--   main = sprintf("Matrice di Confusione tra i Clustering dei due Fold\nARI = %.4f | K1 = %d, K2 = %d", -->
+<!--                  ari_score_gmm, best_k1_gmm, best_k2_gmm), -->
+<!--   angle_col = "45" -->
+<!-- ) -->
+<!-- ``` -->
+
+
+
+## 3.2 Clustering gerarchico
+
+```{r select_k_hclust}
+select_k_hclust <- function(X1_pca, X1_u, X2_u, k_range = 1:10, method = "ward.D2", n_cores = detectCores() - 1) {
+  # 1. Conversione in matrici 2D dense base R
+  X1_pca <- as.matrix(X1_pca)
+  X1_u   <- as.matrix(X1_u)
+  X2_u   <- as.matrix(X2_u)
+  
+  # 2. CALCOLO DELL'ALBERO GERARCHICO SUL FOLD 1 (Una sola volta per l'intero fold)
+  d_mat  <- dist(X1_pca)
+  hc_fit <- hclust(d_mat, method = method)
+  
+  # 3. Inizializzazione cluster parallelo
+  cl_proc <- makeCluster(n_cores)
+  on.exit(stopCluster(cl_proc))
+  
+  # Esportazione delle variabili necessarie ai worker
+  clusterExport(cl_proc, varlist = c("hc_fit", "X1_u", "X2_u"), envir = environment())
+  
+  # 4. Valutazione in parallelo per ogni K (Deterministica)
+  mse_list <- parLapply(cl_proc, k_range, function(k) {
+    if (k == 1) {
+      Y_pred <- matrix(rep(log1p(colMeans(X1_u)), each = nrow(X2_u)), nrow = nrow(X2_u), ncol = ncol(X2_u))
+    } else {
+      # 1. RAGGRUPPA LE CELLULE SUL FOLD 1 (Taglio dell'albero a K cluster)
+      cl_train <- cutree(hc_fit, k = k)
+      
+      # 2. STIMA L'ESPRESSIONE DEI CLUSTER (Media dei conteggi di Fold 1)
+      mean_u   <- rowsum(X1_u, cl_train) / as.vector(table(cl_train))
+      
+      # 3. PREDICE IL TEST SET HELD-OUT (Matrice di predizione in scala log1p)
+      Y_pred   <- log1p(mean_u)[cl_train, ]
+    }
+    # 4. CALCOLA L'MSE DI PREDIZIONE (Scostamento tra Fold 2 reale e Predizione)
+    mean((log1p(X2_u) - Y_pred)^2)
+  })
+  
+  mse_vec <- unlist(mse_list)
+  names(mse_vec) <- k_range
+  
+  # 5. SELEZIONA IL K OTTIMALE
+  return(list(best_k = as.numeric(names(which.min(mse_vec))), mse_values = mse_vec))
+}
+
+# Selezione di K per il Fold 1 (Clustering su X1, Valutazione MSE su X2)
+k_fold1_hclust <- select_k_hclust(X1_pca, X1_unlogged, X2_unlogged,
+                                  k_range = 1:10, method = "ward.D2")
+
+# Selezione di K per il Fold 2 (Training su X2, Valutazione MSE su X1)
+k_fold2_hclust <- select_k_hclust(X2_pca, X2_unlogged, X1_unlogged,
+                                  k_range = 1:10, method = "ward.D2")
+
+best_k1_hc <- k_fold1_hclust$best_k
+best_k2_hc <- k_fold2_hclust$best_k
+
+```
+
+
+```{r best hclust}
+best_k1_hc <- k_fold1_hclust$best_k
+best_k2_hc <- k_fold2_hclust$best_k
+
+# Clustering gerarchico su ciascun fold
+hc1 <- hclust(dist(X1_pca), method = "ward.D2")
+cl1_hc <- cutree(hc1, k = best_k1_hc)
+hc2 <- hclust(dist(X2_pca), method = "ward.D2")
+cl2_hc <- cutree(hc2, k = best_k2_hc)
+
+# Calcolo dell'ARI tra i due clustering
+ari_score_hc = adjustedRandIndex(cl1_hc, cl2_hc)
+
+# Tabella di contingenza a doppia entrata
+mat_confusione_hc <- table(
+  Fold_1 = paste0("F1_C", cl1_hc),
+  Fold_2 = paste0("F2_C", cl2_hc)
+)
+
+# Permutazione ottimale delle colonne (funzione definita nella sezione k-means)
+mat_confusione_perm_hc <- permuta_colonne(mat_confusione_hc)
+
+# Heatmap
+pheatmap(
+  mat_confusione_perm_hc,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  display_numbers = TRUE,
+  number_format = "%.0f",
+  fontsize_number = 11,
+  color = colorRampPalette(c("white", "#deebf7", "#3182bd", "#08519c"))(100),
+  main = sprintf("Matrice di Confusione tra i Clustering dei due Fold\nARI = %.4f | K1 = %d, K2 = %d", 
+                 ari_score_hc, best_k1_hc, best_k2_hc),
+  angle_col = "45"
+)
+```
+
+```{r tsne pc hierarchical}
+library(Rtsne)
+library(ggplot2)
+library(gridExtra)
+
+# 3. Dataframe unico con le stesse coordinate cartesiane per entrambi i fold
+df_tsne <- data.frame(
+  tSNE1 = tsne_full[, 1],
+  tSNE2 = tsne_full[, 2],
+  Fold1_Cluster = factor(cl1_hc),
+  Fold2_Cluster = factor(cl2_hc)
+)
+
+# 4. Grafici affiancati sulle STESSE coordinate t-SNE
+p1 <- ggplot(df_tsne, aes(x = tSNE1, y = tSNE2, color = Fold1_Cluster)) +
+  geom_point(size = 0.8, alpha = 0.7) +
+  theme_minimal() +
+  labs(title = sprintf("Fold 1 (K = %d)", best_k1_hc)) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+p2 <- ggplot(df_tsne, aes(x = tSNE1, y = tSNE2, color = Fold2_Cluster)) +
+  geom_point(size = 0.8, alpha = 0.7) +
+  theme_minimal() +
+  labs(title = sprintf("Fold 2 (K = %d)", best_k2_hc)) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+```{r save hierarchical}
+# >>> RDATA: clustering gerarchico
+df_tsne_hc      <- df_tsne
+p_tsne_hc_fold1 <- p1
+p_tsne_hc_fold2 <- p2
+
+save(k_fold1_hclust, k_fold2_hclust, best_k1_hc, best_k2_hc,
+     hc1, hc2, cl1_hc, cl2_hc, ari_score_hc,
+     mat_confusione_hc, mat_confusione_perm_hc,
+     df_tsne_hc, p_tsne_hc_fold1, p_tsne_hc_fold2,
+     file = file.path(dir_out, "03_gerarchico.RData"))
+# <<< RDATA
+```
+
+
+## 3.3 Metodo di Louvain
+
+```{r select_res_louvain}
+library(igraph)
+
+select_res_louvain <- function(X1_pca, X1_u, X2_u, res_range = seq(0.1, 1.5, by = 0.1), k_knn = 10, seed = 123, n_cores = detectCores() - 1) {
+  
+  X1_pca <- as.matrix(X1_pca)
+  X1_u   <- as.matrix(X1_u)
+  X2_u   <- as.matrix(X2_u)
+  
+  # 1. Costruzione del grafo SNN sulle componenti PCA di Fold 1 (calcolato una sola volta)
+  g1 <- buildSNNGraph(t(X1_pca), k = k_knn)
+  
+  # 2. Inizializzazione cluster parallelo
+  cl_proc <- makeCluster(n_cores)
+  on.exit(stopCluster(cl_proc))
+  
+  # Esportazione delle variabili e del seed base ai worker
+  clusterExport(cl_proc, varlist = c("g1", "X1_u", "X2_u", "seed"), envir = environment())
+  clusterEvalQ(cl_proc, library(igraph)) # Carica igraph in ogni worker
+  
+  # 3. Valutazione in parallelo per ogni valore di Risoluzione
+  mse_list <- parLapply(cl_proc, res_range, function(res) {
+    
+    # Seed univoco e deterministico per ciascuna risoluzione (invariante rispetto a n_cores)
+    set.seed(seed + round(res * 1000))
+    
+    # A. CLUSTERING LOUVAIN CON RISOLUZIONE 'res'
+    louv_fit <- cluster_louvain(g1, resolution = res)
+    cl_train <- as.integer(membership(louv_fit))
+    
+    # B. STIMA L'ESPRESSIONE DEI CLUSTER (Media dei conteggi di Fold 1)
+    mean_u <- rowsum(X1_u, cl_train) / as.vector(table(cl_train))
+    
+    # C. PREDICE IL TEST SET HELD-OUT (Matrice di predizione in scala log1p)
+    Y_pred <- log1p(mean_u)[cl_train, ]
+    
+    # D. CALCOLA L'MSE DI PREDIZIONE
+    mse <- mean((log1p(X2_u) - Y_pred)^2)
+    k_found <- length(unique(cl_train))
+    
+    c(mse = mse, k = k_found)
+  })
+  
+  # 4. Strutturazione risultati
+  res_mat <- do.call(rbind, mse_list)
+  rownames(res_mat) <- res_range
+  
+  best_idx <- which.min(res_mat[, "mse"])
+  best_res <- res_range[best_idx]
+  best_k   <- res_mat[best_idx, "k"]
+  
+  return(list(
+    best_res   = best_res,
+    best_k     = best_k,
+    mse_values = res_mat[, "mse"],
+    k_values   = res_mat[, "k"]
+  ))
+}
+
+res_fold1_louvain <- select_res_louvain(X1_pca, X1_unlogged, X2_unlogged, 
+                                        res_range = seq(0.1, 1.5, by = 0.1))
+
+res_fold2_louvain <- select_res_louvain(X2_pca, X2_unlogged, X1_unlogged, 
+                                        res_range = seq(0.1, 1.5, by = 0.1))
+
+```
+
+```{r best res louvain}
+best_res1 <- res_fold1_louvain$best_res
+best_res2 <- res_fold2_louvain$best_res
+
+# Clustering su ciascun fold
+set.seed(1)
+
+# Fold 1
+g1 <- buildSNNGraph(t(X1_pca), k = 10)
+cl1_louv <- as.integer(membership(cluster_louvain(g1, resolution = best_res1)))
+best_k1_louv <- length(unique(cl1_louv))
+
+# Fold 2
+g2 <- buildSNNGraph(t(X2_pca), k = 10)
+cl2_louv <- as.integer(membership(cluster_louvain(g2, resolution = best_res2)))
+best_k2_louv <- length(unique(cl2_louv))
+
+# Calcolo dell'ARI tra i due clustering
+ari_score_louv = adjustedRandIndex(cl1_louv, cl2_louv)
+
+# Tabella di contingenza a doppia entrata
+mat_confusione_louv <- table(
+  Fold_1 = paste0("F1_C", cl1_louv),
+  Fold_2 = paste0("F2_C", cl2_louv)
+)
+
+# Permutazione ottimale delle colonne (funzione definita nella sezione k-means)
+mat_confusione_perm_louv <- permuta_colonne(mat_confusione_louv)
+
+# Heatmap
+pheatmap(
+  mat_confusione_perm_louv,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  display_numbers = TRUE,
+  number_format = "%.0f",
+  fontsize_number = 11,
+  color = colorRampPalette(c("white", "#deebf7", "#3182bd", "#08519c"))(100),
+  main = sprintf("Matrice di Confusione tra i Clustering dei due Fold\nARI = %.4f | K1 = %d, K2 = %d", 
+                 ari_score_louv, best_k1_louv, best_k2_louv),
+  angle_col = "45"
+)
+```
+
+```{r tsne louvain}
+
+# 3. Dataframe unico con le stesse coordinate cartesiane per entrambi i fold
+df_tsne <- data.frame(
+  tSNE1 = tsne_full[, 1],
+  tSNE2 = tsne_full[, 2],
+  Fold1_Cluster = factor(cl1_louv),
+  Fold2_Cluster = factor(cl2_louv)
+)
+
+# 4. Grafici affiancati sulle STESSE coordinate t-SNE
+p1 <- ggplot(df_tsne, aes(x = tSNE1, y = tSNE2, color = Fold1_Cluster)) +
+  geom_point(size = 0.8, alpha = 0.7) +
+  theme_minimal() +
+  labs(title = sprintf("Fold 1 (K = %d)", best_k1_louv)) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+p2 <- ggplot(df_tsne, aes(x = tSNE1, y = tSNE2, color = Fold2_Cluster)) +
+  geom_point(size = 0.8, alpha = 0.7) +
+  theme_minimal() +
+  labs(title = sprintf("Fold 2 (K = %d)", best_k2_louv)) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+```{r save louvain}
+# >>> RDATA: Louvain
+df_tsne_louv      <- df_tsne
+p_tsne_louv_fold1 <- p1
+p_tsne_louv_fold2 <- p2
+
+save(res_fold1_louvain, res_fold2_louvain, best_res1, best_res2,
+     g1, g2, cl1_louv, cl2_louv, best_k1_louv, best_k2_louv, ari_score_louv,
+     mat_confusione_louv, mat_confusione_perm_louv,
+     df_tsne_louv, p_tsne_louv_fold1, p_tsne_louv_fold2,
+     file = file.path(dir_out, "03_louvain.RData"))
+# <<< RDATA
+```
+
+
+# 4 Confronto tra i metodi
+
+```{r methods at comparison}
+# Funzioni per i 3 metodi
+
+# k-means
+get_ari_km <- function(X1_pca, X2_pca, X1_unlogged, X2_unlogged, 
+                       k_range = 1:10, nstart = 5, seed = 1) {
+  
+  # Selezione di K per il Fold 1
+  k_fold1_kmeans <- select_k_kmeans(X1_pca, X1_unlogged, X2_unlogged,
+                                    k_range = k_range, nstart = nstart, seed = seed)
+  best_k1_km <- k_fold1_kmeans$best_k
+
+  # Selezione di K per il Fold 2 (seed + 1 per indipendenza)
+  k_fold2_kmeans <- select_k_kmeans(X2_pca, X2_unlogged, X1_unlogged,
+                                    k_range = k_range, nstart = nstart, seed = seed + 1)
+  best_k2_km <- k_fold2_kmeans$best_k
+
+  # Clustering k-means su Fold 1
+  set.seed(seed)
+  km1 <- kmeans(X1_pca, centers = best_k1_km, nstart = nstart)
+  cl1_km <- km1$cluster
+  
+  # Clustering k-means su Fold 2
+  set.seed(seed + 1)
+  km2 <- kmeans(X2_pca, centers = best_k2_km, nstart = nstart)
+  cl2_km <- km2$cluster
+
+  # Calcolo dell'ARI
+  adjustedRandIndex(cl1_km, cl2_km)
+}
+
+
+# Clustering gerarchico
+get_ari_hclust <- function(X1_pca, X2_pca, X1_unlogged, X2_unlogged,
+                           k_range = 1:10, method = "ward.D2") {
+  
+  # Selezione di K per il Fold 1
+  k_fold1_hclust <- select_k_hclust(X1_pca, X1_unlogged, X2_unlogged,
+                                    k_range = k_range, method = method)
+  best_k1_hc <- k_fold1_hclust$best_k
+
+  # Selezione di K per il Fold 2
+  k_fold2_hclust <- select_k_hclust(X2_pca, X2_unlogged, X1_unlogged,
+                                    k_range = k_range, method = method)
+  best_k2_hc <- k_fold2_hclust$best_k
+
+  # Clustering gerarchico su ciascun fold
+  hc1 <- hclust(dist(X1_pca), method = method)
+  cl1_hc <- cutree(hc1, k = best_k1_hc)
+  hc2 <- hclust(dist(X2_pca), method = method)
+  cl2_hc <- cutree(hc2, k = best_k2_hc)
+
+  # Calcolo dell'ARI
+  adjustedRandIndex(cl1_hc, cl2_hc)
+}
+
+
+
+get_ari_louv <- function(X1_pca, X2_pca, X1_unlogged, X2_unlogged,
+                         res_range = seq(0.1, 1.5, by = 0.1), seed = 1) {
+  
+  # Selezione parametro di risoluzione sul fold 1
+  res_fold1_louvain <- select_res_louvain(X1_pca, X1_unlogged, X2_unlogged, 
+                                           res_range = res_range, seed = seed)
+  best_res1 <- res_fold1_louvain$best_res
+
+  # Selezione parametro di risoluzione sul fold 2
+  res_fold2_louvain <- select_res_louvain(X2_pca, X2_unlogged, X1_unlogged, 
+                                           res_range = res_range, seed = seed + 1)
+  best_res2 <- res_fold2_louvain$best_res
+  
+  # Fold 1
+  set.seed(seed)
+  g1 <- buildSNNGraph(t(X1_pca), k = 10)
+  cl1_louv <- as.integer(membership(cluster_louvain(g1, resolution = best_res1)))
+  
+  # Fold 2
+  set.seed(seed + 1)
+  g2 <- buildSNNGraph(t(X2_pca), k = 10)
+  cl2_louv <- as.integer(membership(cluster_louvain(g2, resolution = best_res2)))
+  
+  # Calcolo dell'ARI
+  adjustedRandIndex(cl1_louv, cl2_louv)
+}
+
+# Funzione per normalizzare
+norm_fold <- function(X) {
+  sce <- logNormCounts(SingleCellExperiment(list(counts = t(X))))
+  list(u = t(counts(sce) %*% Matrix::Diagonal(x = 1/sizeFactors(sce))), logc = t(logcounts(sce)))
+}
+
+```
+
+
+
+
+```{r 50 simulations}
+N = 50    # ripetizioni per ciascun metodo
+verbose = T    # messaggi durante l'esecuzione
+seed = 1
+
+# Tibble per contenere i risultati
+ari_tib = tibble(km=numeric(N), hc=numeric(N), louv=numeric(N))
+
+time = system.time({
+
+for(i in 1:N) {
+  # if(verbose) cat("Iterazione", i, "di", N, "\n")
+  set.seed(seed+i)
+  
+  # if(verbose) cat("    Splitting della matrice...\n")
+  partition = countsplit(X, folds=2, overdisps=b_vector)
+  X1 = partition[[1]]
+  X2 = partition[[2]]
+
+  # Normalizzazione separata dei due fold di conteggi
+  # if(verbose) cat("    Normalizzazione dei fold...\n")
+  ris_norm1 = norm_fold(X1)
+  ris_norm2 = norm_fold(X2)
+  X1_norm = ris_norm1$logc
+  X2_norm = ris_norm2$logc
+  X1_unlogged = ris_norm1$u
+  X2_unlogged = ris_norm2$u
+  
+  # Calcolo le prime 50 componenti principali
+  # if(verbose) cat("    Calcolo delle componenti principali...\n")
+  pca1_out <- prcomp_irlba(X1_norm, n = 50)
+  pca2_out <- prcomp_irlba(X2_norm, n = 50)
+  X1_pca <- pca1_out$x
+  X2_pca <- pca2_out$x
+  
+  # Calcolo degli ARI
+  # if(verbose) cat("    Calcolo ARI k-means...\n")
+  ari_tib$km[i] = get_ari_km (X1_pca, X2_pca, X1_unlogged, X2_unlogged, 
+                      k_range = 1:10, nstart = 5, seed = seed+i)
+  # if(verbose) cat("    Calcolo ARI clustering gerarchico...\n")
+  ari_tib$hc[i] = get_ari_hclust(X1_pca, X2_pca, X1_unlogged, X2_unlogged, 
+                          k_range = 1:10, method = "ward.D2")
+  if(verbose) cat("    Calcolo ARI Louvain...\n")
+  ari_tib$louv[i] = get_ari_louv(X1_pca, X2_pca, X1_unlogged, X2_unlogged, 
+                                   res_range = seq(0.1, 1.5, by = 0.1), 
+                                   seed = seed+i)
+
+  # >>> RDATA: salvataggio intermedio, se il ciclo si interrompe le iterazioni fatte restano
+  # (valide le prime i righe di ari_tib)
+  save(ari_tib, i, file = file.path(dir_out, "04_ari_intermedio.RData"))
+  # <<< RDATA
+  
+}
+
+})   # chiusura system.time
+
+time / 60
+
+```
+
+```{r mean ari for three methods}
+mean(ari_tib$km)
+mean(ari_tib$hc)
+mean(ari_tib$louv)
+```
+
+
+```{r functions for heatmap}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+library(viridis)
+
+# 1. Funzione per le Heatmap con lo stile esatto di Neufeld (Viridis + no numeri)
+plot_confusion_neufeld <- function(mat_conf, title_text) {
+  # Normalizzazione delle frequenze per colonna (proporzione di cellule)
+  df_mat <- as.data.frame(prop.table(mat_conf, 2))
+  colnames(df_mat) <- c("Fold_1", "Fold_2", "Proporzione")
+  
+  ggplot(df_mat, aes(x = Fold_2, y = Fold_1, fill = Proporzione)) +
+    geom_tile(color = "white", linewidth = 0.3) +
+    scale_fill_viridis_c(limits = c(0, 1), option = "D", name = "Prop.") +
+    labs(title = title_text, x = "Fold 2 Cluster", y = "Fold 1 Cluster") +
+    theme_minimal(base_size = 11) +
+    theme(
+      plot.title      = element_text(size = 10, face = "bold", hjust = 0.5),
+      axis.text.x     = element_text(angle = 45, hjust = 1),
+      panel.grid      = element_blank(),
+      legend.position = "right"
+    )
+}
+
+# Creazione delle 3 Heatmap
+p_km <- plot_confusion_neufeld(
+  mat_confusione_perm_km,
+  sprintf("k-means\nARI = %.4f | K1 = %d, K2 = %d", ari_score_km, best_k1_km, best_k2_km)
+)
+
+p_hc <- plot_confusion_neufeld(
+  mat_confusione_perm_hc,
+  sprintf("Hclust (Ward)\nARI = %.4f | K1 = %d, K2 = %d", ari_score_hc, best_k1_hc, best_k2_hc)
+)
+
+p_louv <- plot_confusion_neufeld(
+  mat_confusione_perm_louv,
+  sprintf("Louvain\nARI = %.4f | K1 = %d, K2 = %d", ari_score_louv, best_k1_louv, best_k2_louv)
+)
+
+# 2. Boxplot del confronto degli ARI sui sdoppiamenti (ari_tib)
+ari_long <- ari_tib %>% 
+  pivot_longer(cols = c(km, hc, louv), names_to = "Metodo", values_to = "ARI") %>% 
+  mutate(Metodo = factor(Metodo, levels = c("km", "hc", "louv"), 
+                                 labels = c("k-means", "Hclust", "Louvain")))
+
+p_box <- ggplot(ari_long, aes(x = Metodo, y = ARI, fill = Metodo)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = 16, show.legend = FALSE) +
+  geom_jitter(width = 0.1, size = 1.5, alpha = 0.6, show.legend = FALSE) +
+  scale_fill_manual(values = c("k-means" = "#3182bd", "Hclust" = "#e6550d", "Louvain" = "#31a354")) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(
+    title = sprintf("Distribuzione ARI (%d sdoppiamenti)", nrow(ari_tib)), 
+    x = "Metodo di Clustering", 
+    y = "Adjusted Rand Index (ARI)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(size = 10, face = "bold", hjust = 0.5))
+p_box
+
+# 3. Assemblaggio in un'unica Figura Composita (Griglia 2x2)
+figura_unica <- (p_km + p_hc) / (p_louv + p_box) + 
+  plot_annotation(
+    title = "Valutazione della Riproducibilità del Clustering via Negative Binomial Count Splitting",
+    theme = theme(plot.title = element_text(size = 13, face = "bold", hjust = 0.5))
+  )
+
+# Mostra la figura a schermo
+print(figura_unica)
+```
+
+```{r save ari}
+# >>> RDATA: confronto tra i metodi (sezione 4)
+ari_medie <- c(km = mean(ari_tib$km), hc = mean(ari_tib$hc), louv = mean(ari_tib$louv))
+
+save(ari_tib, ari_long, ari_medie, N, seed, time,
+     p_km, p_hc, p_louv, p_box, figura_unica,
+     file = file.path(dir_out, "04_confronto_ari.RData"))
+# <<< RDATA
+```
+
+
+# 5. Differential expression
+
+```{r tuning mse modularity}
+
+###### TUNING CON METODO MSE ##########
+
+set.seed(1)
+partition = countsplit(X, folds=3, overdisps=b_vector, 
+                       epsilon = c(0.25, 0.25, 0.5))
+
+XA = partition[[1]]
+XB = partition[[2]]
+XC = partition[[3]]
+
+# Normalizzazione separata dei due fold di conteggi
+ris_normA = norm_fold(XA)
+ris_normB = norm_fold(XB)
+ris_normC = norm_fold(XC)
+XA_norm = ris_normA$logc
+XB_norm = ris_normB$logc
+XC_norm = ris_normC$logc
+XA_unlogged = ris_normA$u
+XB_unlogged = ris_normB$u
+XC_unlogged = ris_normC$u
+
+# Calcolo le prime 50 componenti principali
+pcaA_out <- prcomp_irlba(XA_norm, n = 50)
+XA_pca <- pcaA_out$x
+
+set.seed(1)
+res_foldA_louvain = select_res_louvain(XA_pca, XA_unlogged, XB_unlogged, 
+                                        res_range = seq(0.1, 1.5, by = 0.1))
+best_res = res_foldA_louvain$best_res
+
+g1 <- buildSNNGraph(t(XA_pca), k = 10)
+# cl1 <- as.integer(membership(cluster_louvain(g1, resolution = best_res)))
+# best_k1_louv <- length(unique(cl1))
+
+
+
+
+#### TUNING CON METODO MODULARITA' ########
+
+# 1. Selezione della risoluzione ottimale massimizzando la Modularità del grafo SNN su Fold 1
+# g1 <- buildSNNGraph(t(X1_pca), k = 10)
+# resolutions <- seq(0.1, 1.5, by = 0.1)
+# mods <- sapply(resolutions, function(r) modularity(cluster_louvain(g1, resolution = r)))
+# best_res <- resolutions[which.max(mods)]
+
+
+
+
+
+# 2. Clustering di Louvain su Fold 1 con la risoluzione selezionata
+cl1 <- as.integer(membership(cluster_louvain(g1, resolution = best_res)))
+
+# 3. TEST DIFFERENZIALE SUL FOLD 2 (Post-Selection Inference)
+markers <- findMarkers(t(XC_norm), groups = cl1)         # Test DE su Fold 2 usando i cluster di Fold 1
+
+# 4. ISPEZIONE DEI TOP GENI DIFFERENZIALMENTE ESPRESSI (FDR < 0.05)
+top_genes <- lapply(markers, function(df) head(rownames(df[df$FDR < 0.05, ]), 5))
+print(top_genes)
+```
+
+
+```{r percentage geni DE}
+# 1. Percentuale TOTALE di geni DE unici sull'intero genoma testato
+100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(X2_norm)
+
+# 2. Percentuale di geni DE per CIASCUN cluster
+100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(X2_norm)
+```
+
+```{r save first test}
+# >>> RDATA: risultati del primo findMarkers (il chunk dopo sovrascrive markers e top_genes)
+markers_any         <- markers
+top_genes_any       <- top_genes
+perc_DE_totale_any  <- 100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(X2_norm)
+perc_DE_cluster_any <- 100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(X2_norm)
+# <<< RDATA
+```
+
+```{r bilanced and restricted filter}
+# 1. Filtro bilanciato: Log2-FC >= 1 e DE rispetto ad almeno la metà degli altri cluster
+markers <- findMarkers(t(XC_norm), groups = cl1, pval.type = "some", lfc = 1)
+
+# 2. Filtro restrittivo (Marker puri): DE rispetto a TUTTI gli altri cluster
+# markers <- findMarkers(t(X2_norm), groups = cl1, pval.type = "all", lfc = 1)
+
+# Top 5 geni marker reali con FDR < 0.05
+top_genes <- lapply(markers, function(df) head(rownames(df[df$FDR < 0.05, ]), 5))
+print(top_genes)
+```
+
+```{r percentage geni DE markers bilanced}
+# 1. Percentuale TOTALE di geni DE unici sull'intero genoma testato
+100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(X2_norm)
+
+# 2. Percentuale di geni DE per CIASCUN cluster
+100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(X2_norm)
+```
+
+```{r save de}
+# >>> RDATA: espressione differenziale (sezione 5)
+markers_some         <- markers
+top_genes_some       <- top_genes
+perc_DE_totale_some  <- 100 * length(unique(unlist(lapply(markers, \(d) rownames(d[d$FDR < 0.05, ]))))) / ncol(X2_norm)
+perc_DE_cluster_some <- 100 * sapply(markers, \(d) sum(d$FDR < 0.05, na.rm = TRUE)) / ncol(X2_norm)
+g_foldA              <- g1
+
+save(XA, XB, XC, pcaA_out, XA_pca, res_foldA_louvain, best_res, g_foldA, cl1,
+     markers_any, top_genes_any, perc_DE_totale_any, perc_DE_cluster_any,
+     markers_some, top_genes_some, perc_DE_totale_some, perc_DE_cluster_some,
+     file = file.path(dir_out, "05_espressione_differenziale.RData"))
+# <<< RDATA
+```
+
+## Analisi Biologica dei Geni Marker e Annotazione dei Cluster
+
+I conteggi sono stati divisi in tre fold: i cluster sono stati identificati sul fold XA («Fold 1» nei grafici), la risoluzione di Louvain è stata scelta usando il fold XB e il test di espressione differenziale è stato condotto sul fold XC («Fold 2» nei grafici), condizionatamente ai cluster (*Post-Selection Inference*). Gli Ensembl ID sono stati poi convertiti nei rispettivi **Gene Symbol** ufficiali per identificare le popolazioni cellulari presenti nel dataset.
+
+---
+
+### 1. Mappatura dei Geni Chiave e Firme Molecolari
+
+La tabella sottostante riassume i principali geni con **FDR < 0.05** che risultano più espressi nei cluster indicati, organizzati per tipo cellulare di riferimento:
+
+| Ensembl ID | Gene Symbol | Descrizione / Ruolo Biologico | Tipo Cellulare Marcato |
+| :--- | :--- | :--- | :--- |
+| **ENSG00000156738** | `MS4A1` (CD20) | Marcatore di superficie delle cellule B mature | Linfociti B (cluster 1) |
+| **ENSG00000105369** | `CD79A` | Componente della catena di trasduzione del recettore (BCR) | Linfociti B (cluster 1) |
+| **ENSG00000007312** | `CD79B` | Seconda catena di trasduzione del recettore (BCR) | Linfociti B (cluster 1) |
+| **ENSG00000211592** | `IGKC` | Regione costante della catena leggera kappa delle immunoglobuline | Linfociti B (cluster 1) |
+| **ENSG00000019582** | `CD74` | Catena invariante del complesso MHC di classe II | Linfociti B (cluster 1) |
+| **ENSG00000204287** | `HLA-DRA` | Complesso Maggiore di Istocompatibilità (MHC classe II, catena alpha) | Cellule presentanti l'antigene (cluster 1 e 2) |
+| **ENSG00000196126** | `HLA-DRB1` | Complesso Maggiore di Istocompatibilità (MHC classe II, catena beta) | Cellule presentanti l'antigene (cluster 1 e 2) |
+| **ENSG00000090382** | `LYZ` | Lisozima, enzima secreto dalle cellule mieloidi | Monociti (cluster 2) |
+| **ENSG00000143546** | `S100A8` | Calgranulina A, pro-infiammatoria / allarmina | Monociti (cluster 2) |
+| **ENSG00000163220** | `S100A9` | Calgranulina B, pro-infiammatoria / allarmina | Monociti (cluster 2) |
+| **ENSG00000163221** | `S100A12` | Calgranulina C, legante il calcio, coinvolta nella risposta immune | Monociti (cluster 2) |
+| **ENSG00000085265** | `FCN1` | Ficolina 1, proteina di riconoscimento dell'immunità innata | Monociti (cluster 2) |
+| **ENSG00000204482** | `LST1` | Proteina di membrana legata alla risposta infiammatoria | Monociti (cluster 2) |
+| **ENSG00000101439** | `CST3` | Cistatina C, molto espressa nelle cellule mieloidi | Monociti (cluster 2) |
+| **ENSG00000011600** | `TYROBP` | Proteina adattatrice (DAP12) dei recettori dell'immunità innata | Monociti (cluster 2) |
+| **ENSG00000087086** | `FTL` | Catena leggera della Ferritina (metabolismo del ferro) | Monociti (cluster 2) |
+| **ENSG00000277734** | `TRAC` | Regione costante della catena alpha del recettore dei linfociti T (TCR) | Linfociti T (cluster 3) |
+| **ENSG00000008517** | `IL32` | Interleuchina 32, citochina pro-infiammatoria | Linfociti T e NK (cluster 3 e 4) |
+| **ENSG00000105374** | `NKG7` | Proteina dei granuli citotossici | Cellule NK / T citotossici (cluster 4) |
+| **ENSG00000115523** | `GNLY` | Granulisina, proteina citotossica | Cellule NK / T citotossici (cluster 4) |
+| **ENSG00000145649** | `GZMA` | Granzyme A, proteasi per l'induzione dell'apoptosi | Cellule NK / T citotossici (cluster 4) |
+| **ENSG00000271503** | `CCL5` | Chemochina RANTES, attrattore cellulare immunitario | Cellule NK / T citotossici (cluster 4) |
+
+---
+
+### 2. Annotazione e Caratterizzazione dei Cluster
+
+Dall'analisi congiunta dei marker emersi per ciascun gruppo, è stata assegnata l'identità biologica ai quattro cluster identificati dall'algoritmo di Louvain:
+
+* **Cluster 1 — Linfociti B**: Caratterizzato dall'espressione di `MS4A1` (CD20), `CD79A`, `CD79B` e dei geni delle immunoglobuline (`IGKC`, `IGHM`, `IGHD`), insieme ai geni MHC di classe II (`HLA-DRA`, `CD74`).
+* **Cluster 2 — Monociti (in prevalenza classici)**: Fortemente arricchito per geni pro-infiammatori e di risposta mieloide come `LYZ`, `S100A8`, `S100A9`, `S100A12`, `FCN1` e `LST1`; esprime anche `HLA-DRA`.
+* **Cluster 3 — Linfociti T**: Risultano più espressi `TRAC` e `IL32`, meno espressi i geni MHC di classe II (`HLA-DRA`, `CD74`, `HLA-DRB1`). Con il filtro adottato emergono solo questi due marker positivi: il cluster raccoglie probabilmente sottopopolazioni T diverse, che questa analisi non separa.
+* **Cluster 4 — Cellule Natural Killer (NK) / Linfociti T Citotossici**: Definito dalla presenza dei fattori di lisi cellulare `GZMA`, `GNLY`, `NKG7` e la chemochina `CCL5`, con bassa espressione dei geni MHC di classe II. Si tratta di marker condivisi dalle due popolazioni, che quindi restano nello stesso gruppo.
+
+---
+
+### 3. Validazione Metodologica della Post-Selection Inference
+
+> **Nota Metodologica:** L'emergere distinto e statisticamente significativo (**FDR < 0.05**) dei marker biologici canonici sopra descritti conferma l'efficacia del **Negative Binomial Count Splitting**. 
+> 
+> Poiché i test di espressione differenziale sono stati eseguiti sui conteggi del **fold XC**, **indipendenti** dal clustering effettuato sul **fold XA**, l'analisi permette di controllare il tasso di falsi positivi (*Type I Error Rate*), evitando le distorsioni legate al fenomeno del *double-dipping*. L'indipendenza tra i fold è però approssimata, perché i parametri di sovradispersione sono stimati dai dati.
+
+# 5.1 grafici
+
+```{r plots}
+library(Rtsne)
+library(ggplot2)
+library(patchwork)
+
+# 1. NORMALIZZAZIONE, PCA E t-SNE SULLA MATRICE ORIGINALE X
+ris_norm_X <- norm_fold(X)
+X_norm     <- ris_norm_X$logc
+pca_X      <- prcomp_irlba(X_norm, n = 30)$x
+
+set.seed(123)
+tsne_res <- Rtsne(pca_X, perplexity = 30, pca=F)$Y
+
+df_plot <- data.frame(
+  tSNE1   = tsne_res[, 1], 
+  tSNE2   = tsne_res[, 2], 
+  Cluster = factor(cl1)
+)
+
+top_genes_vec    <- unique(unlist(top_genes))
+# XC_norm è il fold usato per il test DE (X2_norm qui è quello dell'ultima iterazione della sezione 4)
+df_plot$DE_score <- rowMeans(XC_norm[, top_genes_vec, drop = FALSE])
+
+# Grafico 1: t-SNE con PUNTI INGRANDITI NELLA LEGENDA (override.aes)
+p1 <- ggplot(df_plot, aes(tSNE1, tSNE2, color = Cluster)) +
+  geom_point(size = 0.8, alpha = 0.7) +
+  labs(title = "t-SNE (Matrice X): Cluster di Fold 1") + 
+  theme_minimal() +
+  guides(color = guide_legend(override.aes = list(size = 3.5, alpha = 1)))
+
+# Grafico 2: t-SNE con LEGENDA CONTINUA PIÙ GRANDE (barheight / barwidth)
+p2 <- ggplot(df_plot, aes(tSNE1, tSNE2, color = DE_score)) +
+  geom_point(size = 0.8) + 
+  scale_color_viridis_c(option = "magma") +
+  labs(title = "t-SNE (Matrice X): Concentrazione Geni DE (Fold 2)", color = "Expr. Media") + 
+  theme_minimal() +
+  guides(color = guide_colorbar(barheight = unit(3, "cm"), barwidth = unit(0.5, "cm")))
+
+# 2. DIAGNOSTICA ERRORE I TIPO (VOLCANO PLOT E BARPLOT)
+df_de <- as.data.frame(markers[[1]])
+df_de$Significativo <- df_de$FDR < 0.05
+
+p3 <- ggplot(df_de, aes(x = summary.logFC, y = -log10(p.value), color = Significativo)) +
+  geom_point(alpha = 0.6, size = 1) +
+  scale_color_manual(values = c("grey60", "red3")) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "blue") +
+  labs(title = "Volcano Plot (Cluster 1 - Fold 2)", x = "Log2 Fold Change", y = "-log10(p-value)") + 
+  theme_minimal() +
+  guides(color = guide_legend(override.aes = list(size = 3)))
+
+n_de   <- sapply(markers, function(df) sum(df$FDR < 0.05, na.rm = TRUE))
+df_bar <- data.frame(Cluster = factor(names(n_de)), Geni_DE = n_de)
+
+p4 <- ggplot(df_bar, aes(Cluster, Geni_DE, fill = Cluster)) +
+  geom_col(show.legend = FALSE) +
+  labs(title = "N° Geni DE Validi per Cluster (FDR < 0.05)", y = "Conteggio Geni") + 
+  theme_minimal()
+
+# 3. FIGURA UNICA COMPOSITA (2x2)
+(p1 + p2) / (p3 + p4)
+```
+
+```{r save de plots}
+# >>> RDATA: grafici della sezione 5.1
+p_tsne_cluster <- p1
+p_tsne_DE      <- p2
+p_volcano      <- p3
+p_barplot_DE   <- p4
+figura_DE      <- (p1 + p2) / (p3 + p4)
+
+save(pca_X, tsne_res, df_plot, top_genes_vec, df_de, n_de, df_bar,
+     p_tsne_cluster, p_tsne_DE, p_volcano, p_barplot_DE, figura_DE,
+     file = file.path(dir_out, "05_1_grafici_DE.RData"))
+# <<< RDATA
+```
+
+```{r save sce sce_clean} 
+# New rows
+# porta i conteggi in memoria, così si leggono anche sul PC di Luca
+counts(sce)          <- as(counts(sce), "dgCMatrix")
+counts(sce_clean)    <- as(counts(sce_clean), "dgCMatrix")
+logcounts(sce_clean) <- as(logcounts(sce_clean), "dgCMatrix")
+
+save.image("app_dati.RData")
+# New rows
+```
+
+```{r save all} 
+# New rows
+e <- new.env()
+for (f in list.files("risultati_RData", "\\.RData$", full.names = TRUE)) load(f, envir = e)
+save(list = ls(e), envir = e, file = "applicazione_dati.RData")
+# New rows
+```
+
+```{r abbreviated commands}
+# New rows
+load("applicazione_dati.RData")
+ls()   # elenco degli oggetti caricati
+# load non stampa nulla, è normale: gli oggetti compaiono nel pannello Environment.
+# 
+# Per vedere i risultati:
+
+library(ggplot2)
+library(patchwork)
+library(S4Vectors)     # per le tabelle dei marker
+
+tabella1_qc            # metriche di qualità
+discard_table          # cellule scartate
+figura_unica           # confronto tra i metodi (heatmap e boxplot ARI)
+ari_medie              # ARI medio di k-means, gerarchico e Louvain
+figura_DE              # t-SNE, volcano plot e geni DE per cluster
+top_genes_some         # top geni marker per cluster
+markers_some[[1]]      # tabella completa del cluster 1
+# Le heatmap con i numeri non sono salvate come grafici, ma le puoi ridisegnare dalle matrici (_km, _hc o _louv):
+
+pheatmap::pheatmap(mat_confusione_perm_km, cluster_rows = FALSE, cluster_cols = FALSE,
+                   display_numbers = TRUE, number_format = "%.0f")
+pheatmap::pheatmap(mat_confusione_perm_hc, cluster_rows = FALSE, cluster_cols = FALSE,
+                   display_numbers = TRUE, number_format = "%.0f")
+pheatmap::pheatmap(mat_confusione_perm_louv, cluster_rows = FALSE, cluster_cols = FALSE,
+                   display_numbers = TRUE, number_format = "%.0f")
+# New rows
+```
+
